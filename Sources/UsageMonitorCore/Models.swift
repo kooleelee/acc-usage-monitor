@@ -1,0 +1,816 @@
+import Foundation
+
+// MARK: - Provider Identity & Protocol
+
+public enum ProviderID: String, Codable, CaseIterable, Hashable, Sendable {
+    case codex
+    case claudeCode
+    case antigravity
+
+    public var displayName: String {
+        switch self {
+        case .codex: return "Codex"
+        case .claudeCode: return "Claude Code"
+        case .antigravity: return "Antigravity"
+        }
+    }
+
+    public var cliName: String {
+        switch self {
+        case .codex: return "codex"
+        case .claudeCode: return "claude"
+        case .antigravity: return "agy"
+        }
+    }
+
+    public var loginHint: String {
+        switch self {
+        case .codex: return "codex login"
+        case .claudeCode: return "claude auth login"
+        case .antigravity: return "agy"
+        }
+    }
+
+    public var menuBarPrefix: String {
+        switch self {
+        case .codex: return "Codex"
+        case .claudeCode: return "Claude"
+        case .antigravity: return "Agy"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .codex: return "terminal.fill"
+        case .claudeCode: return "chevron.left.forwardslash.chevron.right"
+        case .antigravity: return "sparkles"
+        }
+    }
+
+    public var accentHex: UInt32 {
+        switch self {
+        case .codex: return 0x10B981
+        case .claudeCode: return 0xC96442
+        case .antigravity: return 0x6366F1
+        }
+    }
+
+    public var secondaryAccentHex: UInt32 {
+        switch self {
+        case .codex: return 0x34D399
+        case .claudeCode: return 0xE08362
+        case .antigravity: return 0x38BDF8
+        }
+    }
+}
+
+public protocol UsageProvider: Sendable {
+    var id: ProviderID { get }
+    func fetch() async throws -> ProviderSnapshot
+    func prepareForManualRetry()
+    /// Upgrades a snapshot restored from the on-disk cache to the current format: returns it (possibly rewritten),
+    /// or nil to drop it. Each provider owns its own legacy-format cleanup (F-12).
+    func migrateCachedSnapshot(_ snapshot: ProviderSnapshot) -> ProviderSnapshot?
+}
+
+public extension UsageProvider {
+    func prepareForManualRetry() {}
+    func migrateCachedSnapshot(_ snapshot: ProviderSnapshot) -> ProviderSnapshot? { snapshot }
+}
+
+// MARK: - Unified Quota Models (Custom Decodable enforces Sanitizer & Caps on cache load, R2-06)
+
+public enum QuotaResetState: Codable, Equatable, Sendable {
+    case untouched
+    case scheduled(Date)
+    case unknown
+
+    public var date: Date? {
+        if case let .scheduled(date) = self { return date }
+        return nil
+    }
+}
+
+public struct ProviderBadge: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let text: String
+    public let helpText: String?
+    public let tintHex: UInt32
+
+    public init(id: String, text: String, helpText: String? = nil, tintHex: UInt32) {
+        self.id = Sanitizer.sanitizeText(id, maxLength: 64)
+        self.text = Sanitizer.sanitizeText(text, maxLength: 24)
+        self.helpText = helpText.map { Sanitizer.sanitizeText($0, maxLength: 120) }
+        self.tintHex = tintHex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let text = try c.decode(String.self, forKey: .text)
+        let helpText = try c.decodeIfPresent(String.self, forKey: .helpText)
+        let tintHex = try c.decode(UInt32.self, forKey: .tintHex)
+        self.init(id: id, text: text, helpText: helpText, tintHex: tintHex)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, helpText, tintHex
+    }
+}
+
+public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let shortLabel: String
+    /// Remaining quota fraction in 0.0 ... 1.0 (sanitized to finite values)
+    public let remainingFraction: Double
+    public let resetState: QuotaResetState
+    public let windowMinutes: Int?
+
+    public init(
+        id: String,
+        label: String,
+        shortLabel: String,
+        remainingFraction: Double,
+        resetState: QuotaResetState,
+        windowMinutes: Int? = nil
+    ) {
+        self.id = Sanitizer.sanitizeText(id, maxLength: 64)
+        self.label = Sanitizer.sanitizeText(label, maxLength: 48)
+        self.shortLabel = Sanitizer.sanitizeText(shortLabel, maxLength: 16)
+        let clamped = Self.clampFraction(remainingFraction)
+        self.remainingFraction = clamped
+        self.resetState = Self.normalizedResetState(resetState, remainingFraction: clamped)
+        self.windowMinutes = windowMinutes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let label = try c.decode(String.self, forKey: .label)
+        let shortLabel = try c.decode(String.self, forKey: .shortLabel)
+        let remainingFraction = try c.decode(Double.self, forKey: .remainingFraction)
+        let resetState = try c.decode(QuotaResetState.self, forKey: .resetState)
+        let windowMinutes = try c.decodeIfPresent(Int.self, forKey: .windowMinutes)
+        self.init(
+            id: id,
+            label: label,
+            shortLabel: shortLabel,
+            remainingFraction: remainingFraction,
+            resetState: resetState,
+            windowMinutes: windowMinutes
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, shortLabel, remainingFraction, resetState, windowMinutes
+    }
+
+    /// BL-010: When the quota is (effectively) 100%, nothing has been consumed in the current window.
+    /// Upstream APIs (Codex / Claude / Antigravity) then report a rolling `now + window` reset time,
+    /// which shows up as a misleading `4h 59m` countdown that snaps back after every refresh.
+    /// Normalize any full window to `.untouched` ("Full") — also applied to cached snapshots on decode.
+    public static let fullQuotaThreshold = 0.999
+
+    static func normalizedResetState(_ state: QuotaResetState, remainingFraction: Double) -> QuotaResetState {
+        guard case .scheduled = state else { return state }
+        // Same 0.999 threshold as the three provider parsers (F-05): 0.1%–0.5% real usage keeps its real countdown.
+        return clampFraction(remainingFraction) >= fullQuotaThreshold ? .untouched : state
+    }
+
+    public static func clampFraction(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.0 }
+        return min(max(raw, 0.0), 1.0)
+    }
+
+    public var clampedFraction: Double {
+        Self.clampFraction(remainingFraction)
+    }
+
+    public var remainingPercent: Int {
+        Int((clampedFraction * 100.0).rounded())
+    }
+
+    public var usedPercent: Int {
+        100 - remainingPercent
+    }
+
+    /// Identifies a 5-hour quota window (used for simplified menu bar display, BL-001).
+    public var isFiveHourWindow: Bool {
+        if let mins = windowMinutes {
+            return (290...310).contains(mins)
+        }
+        let lowerShort = shortLabel.lowercased()
+        return shortLabel == "5小时"
+            || lowerShort == "5h"
+            || label.contains("5小时")
+            || label.lowercased().contains("5h")
+    }
+}
+
+public struct QuotaGroup: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let shortTitle: String
+    public let subtitle: String?
+    public let windows: [QuotaWindow]
+
+    public init(
+        id: String,
+        title: String,
+        shortTitle: String? = nil,
+        subtitle: String? = nil,
+        windows: [QuotaWindow]
+    ) {
+        let cleanTitle = Sanitizer.sanitizeText(title, maxLength: 64)
+        self.id = Sanitizer.sanitizeText(id, maxLength: 64)
+        self.title = cleanTitle
+        self.shortTitle = Sanitizer.sanitizeText(shortTitle ?? cleanTitle, maxLength: 24)
+        self.subtitle = subtitle.map { Sanitizer.sanitizeText($0, maxLength: 256) }
+        self.windows = Array(windows.prefix(Sanitizer.maxWindowsPerGroup))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let title = try c.decode(String.self, forKey: .title)
+        let shortTitle = try c.decodeIfPresent(String.self, forKey: .shortTitle)
+        let subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
+        let windows = try c.decode([QuotaWindow].self, forKey: .windows)
+        self.init(id: id, title: title, shortTitle: shortTitle, subtitle: subtitle, windows: windows)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, shortTitle, subtitle, windows
+    }
+}
+
+public struct ProviderSnapshot: Codable, Equatable, Sendable {
+    public let providerID: ProviderID
+    public let badges: [ProviderBadge]
+    public let groups: [QuotaGroup]
+    public let fetchedAt: Date
+    public let ordinaryUsageAllowed: Bool?
+
+    public init(
+        providerID: ProviderID,
+        badges: [ProviderBadge] = [],
+        groups: [QuotaGroup],
+        fetchedAt: Date = Date(),
+        ordinaryUsageAllowed: Bool? = nil
+    ) {
+        self.providerID = providerID
+        self.badges = Array(badges.prefix(6))
+        self.groups = Array(groups.prefix(Sanitizer.maxGroupsPerProvider))
+        self.fetchedAt = fetchedAt
+        self.ordinaryUsageAllowed = ordinaryUsageAllowed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let providerID = try c.decode(ProviderID.self, forKey: .providerID)
+        let badges = try c.decodeIfPresent([ProviderBadge].self, forKey: .badges) ?? []
+        let groups = try c.decode([QuotaGroup].self, forKey: .groups)
+        let fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+        let ordinaryUsageAllowed = try c.decodeIfPresent(Bool.self, forKey: .ordinaryUsageAllowed)
+        self.init(
+            providerID: providerID,
+            badges: badges,
+            groups: groups,
+            fetchedAt: fetchedAt,
+            ordinaryUsageAllowed: ordinaryUsageAllowed
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case providerID, badges, groups, fetchedAt, ordinaryUsageAllowed
+    }
+
+    /// Remaining percentage of the primary 5-hour quota window (simplified menu bar display, BL-001).
+    public var fiveHourRemainingPercent: Int? {
+        if let primary = groups.first?.windows.first(where: \.isFiveHourWindow) {
+            return primary.remainingPercent
+        }
+        return groups.lazy.flatMap(\.windows).first(where: \.isFiveHourWindow)?.remainingPercent
+    }
+}
+
+// MARK: - Unified Provider Errors (Sanitized & Actionable)
+
+public enum ProviderErrorKind: String, Codable, Equatable, Sendable {
+    case cliNotFound
+    case authRequired
+    case networkFailure
+    case timeout
+    case outputLimitExceeded
+    case invalidResponse
+    case processFailed
+    case cancelled
+    /// Automatic queries were stopped on purpose (e.g. the Claude model-call guard) until a manual retry (C-07).
+    case paused
+}
+
+public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
+    public let provider: ProviderID
+    public let kind: ProviderErrorKind
+    public let userMessage: String
+    public let diagnosticDetail: String?
+
+    private static let http401Regex = try? NSRegularExpression(
+        pattern: #"(?i)(\bhttp[^\s]{0,12}\s+401\b|\bstatus(?:\s*code)?\s*[:=]?\s*401\b|\b401\s+unauthorized\b)"#
+    )
+
+    public init(
+        provider: ProviderID,
+        kind: ProviderErrorKind,
+        userMessage: String,
+        diagnosticDetail: String? = nil
+    ) {
+        self.provider = provider
+        self.kind = kind
+        self.userMessage = userMessage
+        self.diagnosticDetail = diagnosticDetail.map { Sanitizer.redactSensitiveInfo($0, maxLength: 280) }
+    }
+
+    /// Whether the UI should offer copying the provider's login command.
+    public var suggestsLoginCommand: Bool {
+        kind == .authRequired
+    }
+
+    public var errorDescription: String? { userMessage }
+
+    /// `userMessage` led by the service name, unless the message already names it anywhere (C-07):
+    /// avoids "Claude Code：…Claude Code…" in the menu bar and the widget footer tooltip alike.
+    public var messageWithProviderName: String {
+        userMessage.contains(provider.displayName) ? userMessage : "\(provider.displayName)：\(userMessage)"
+    }
+
+    /// One-line form for the menu bar menu, where an item is as wide as its longest title. Long messages get a short
+    /// title; the menu shows the full `messageWithProviderName` as the item's tooltip (RU-1).
+    public var menuSummary: String {
+        switch kind {
+        case .paused:
+            return "\(provider.displayName)：已暂停自动查询，更新后点「立即刷新」重试"
+        default:
+            return messageWithProviderName
+        }
+    }
+
+    public static func classifyFailure(
+        provider: ProviderID,
+        rawDetail: String,
+        exitCode: Int32? = nil
+    ) -> ProviderError {
+        let lower = rawDetail.lowercased()
+        let cliName = provider.cliName
+        let loginHint = provider.loginHint
+
+        let hasHTTP401: Bool = {
+            guard let regex = http401Regex else { return false }
+            let range = NSRange(rawDetail.startIndex..., in: rawDetail)
+            return regex.firstMatch(in: rawDetail, range: range) != nil
+        }()
+
+        if lower.contains("unauthenticated")
+            || lower.contains("not authenticated")
+            || lower.contains("unauthorized")
+            || lower.contains("not logged in")
+            || lower.contains("login required")
+            || lower.contains("invalid_grant")
+            || hasHTTP401
+            || lower.contains("sign in")
+            || (lower.contains("auth") && lower.contains("expired"))
+            || (lower.contains("login") && lower.contains("expired"))
+            || lower.contains("run /login")
+            || lower.contains("token revoked")
+            || lower.contains("reached its time limit")
+        {
+            return ProviderError(
+                provider: provider,
+                kind: .authRequired,
+                userMessage: "\(provider.displayName) 未登录或会话已过期，请在终端运行 \(loginHint) 重新登录",
+                diagnosticDetail: rawDetail
+            )
+        }
+
+        if lower.contains("timed out")
+            || lower.contains("i/o timeout")
+            || lower.contains("context deadline exceeded")
+            || lower.contains("deadline exceeded")
+            || lower.contains("request timeout")
+        {
+            return ProviderError(
+                provider: provider,
+                kind: .timeout,
+                userMessage: "\(provider.displayName) 请求超时，请检查网络后重试",
+                diagnosticDetail: rawDetail
+            )
+        }
+
+        if lower.contains("could not resolve host")
+            || lower.contains("no such host")
+            || lower.contains("failed to lookup address")
+            || lower.contains("network is unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("connection refused")
+            || lower.contains("connection reset")
+            || lower.contains("connection closed")
+            || lower.contains("error sending request for url")
+            || lower.contains("proxyconnect")
+            || lower.contains("dial tcp")
+            || lower.contains("unexpected eof")
+            || lower.contains("tls")
+            || lower.contains("dns")
+            || lower.contains("offline")
+            || lower.contains("status = unavailable")
+            || lower.contains("502 bad gateway")
+            || lower.contains("503 service unavailable")
+            || lower.contains("504 gateway timeout")
+        {
+            return ProviderError(
+                provider: provider,
+                kind: .networkFailure,
+                userMessage: "\(provider.displayName) 网络连接失败，请检查网络或代理后重试",
+                diagnosticDetail: rawDetail
+            )
+        }
+
+        let codeSuffix = exitCode.map { "（退出码 \($0)）" } ?? ""
+        return ProviderError(
+            provider: provider,
+            kind: .processFailed,
+            userMessage: "\(cliName) 执行失败\(codeSuffix)，请点击重试",
+            diagnosticDetail: rawDetail
+        )
+    }
+}
+
+public enum ProviderStatus: Equatable, Sendable {
+    case idle
+    case loading
+    case ready
+    case error(ProviderError)
+
+    public var error: ProviderError? {
+        if case let .error(err) = self { return err }
+        return nil
+    }
+}
+
+// MARK: - Cache Schema
+
+public struct CachedUsageData: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public let schemaVersion: Int
+    public var snapshots: [ProviderID: ProviderSnapshot]
+    public var savedAt: Date
+
+    public init(
+        schemaVersion: Int = Self.currentSchemaVersion,
+        snapshots: [ProviderID: ProviderSnapshot],
+        savedAt: Date = Date()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.snapshots = snapshots
+        self.savedAt = savedAt
+    }
+}
+
+// MARK: - App Identity
+
+/// ARCH-2：应用 ID 只在这里定义一次（须与 `Resources/Info.plist` 的 `CFBundleIdentifier` 一致，有测试守护）。
+/// fork 后想改 ID 时改这里和 Info.plist 两处即可；注意改 ID 会让已有用户的设置与缓存失效。
+public enum AppIdentity {
+    public static let defaultBundleIdentifier = "com.koolee.usagemonitor"
+}
+
+// MARK: - Widget Preferences Types
+
+public enum WidgetPinMode: String, CaseIterable, Codable, Sendable {
+    case desktop
+    case floating
+
+    public var title: String {
+        switch self {
+        case .desktop: return "贴在桌面（窗口下方）"
+        case .floating: return "始终置顶（窗口上方）"
+        }
+    }
+}
+
+public enum WidgetLayoutMetrics {
+    public static let standardWidth: CGFloat = 396
+    public static let maxCardHeight: CGFloat = 560
+    public static let screenMargin: CGFloat = 22
+    public static let clampMargin: CGFloat = 8
+}
+
+// MARK: - Sanitizer & Validation Limits (Precompiled Regexes, Grapheme-Safe Truncation, Comprehensive Redaction)
+
+public enum Sanitizer {
+    public static let maxGroupsPerProvider = 16
+    public static let maxWindowsPerGroup = 8
+    /// Reasonable Unix timestamp bounds: 1970-01-02 .. 2100-01-01
+    public static let minValidEpochSeconds: Double = 86_400
+    public static let maxValidEpochSeconds: Double = 4_102_444_800
+
+    private static let csiRegex = try? NSRegularExpression(pattern: #"\x1B\[[0-?]*[ -/]*[@-~]"#)
+    private static let oscRegex = try? NSRegularExpression(pattern: #"\x1B\][^\x07\x1B]*(\x07|\x1B\\)"#)
+    private static let userDirRegex = try? NSRegularExpression(pattern: #"(?i)/Users/[^/\s"'`]+"#)
+
+    /// Validates a reverse-DNS bundle identifier for safe directory, plist, and launchd label use (R4-18).
+    public static func validatedBundleIdentifier(
+        _ raw: String? = Bundle.main.bundleIdentifier,
+        fallback: String = AppIdentity.defaultBundleIdentifier
+    ) -> String {
+        guard let candidate = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !candidate.isEmpty,
+              candidate.count <= 128,
+              !candidate.contains(".."),
+              !candidate.hasPrefix("."),
+              !candidate.hasSuffix(".")
+        else {
+            return fallback
+        }
+        let valid = candidate.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x30 && s.value <= 0x39) // 0-9
+            || (s.value >= 0x41 && s.value <= 0x5A) // A-Z
+            || (s.value >= 0x61 && s.value <= 0x7A) // a-z
+            || s.value == 0x2E // .
+            || s.value == 0x2D // -
+        }
+        return valid ? candidate : fallback
+    }
+
+    private static let redactionRules: [(NSRegularExpression, String)] = {
+        let specs: [(String, String)] = [
+            // Go http.Header bracketed format: map[Authorization:[Bearer <tok>]] / Proxy-Authorization:[Basic <b64>] (V-02)
+            (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*\[(?:[A-Za-z0-9._\-]+\s+)?)[^\]\s,;\"']{6,}"#, "$1[REDACTED]"),
+            // Double-quoted JSON Authorization / Proxy-Authorization (allows JSON escapes like \/ and \u0026, V-02)
+            (#"(?i)((?<!\\)\"(?:authorization|proxy-authorization)\"\s*[:=]\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            // Nested escaped double-quoted \"Authorization\":\"...\" (whole closing \" optional to prevent tail leak, V-02).
+            // All 4 nested clusters tokenize \\\\ (escaped backslash) and \\\" (escaped quote inside the value) first,
+            // so an inner quote never acts as the closing \" and leaks the tail (F-02).
+            (#"(?i)(\\\"(?:authorization|proxy-authorization)\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
+            // Single-quoted 'Authorization': '...' (Python/JS dict logs, V-02)
+            (#"(?i)('(?:authorization|proxy-authorization)'\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            // Unquoted Authorization / Proxy-Authorization headers (exclude [ ] so Go bracketed headers aren't corrupted, R3-04, V-02)
+            (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._\-]+\s+)?)[^\s,;\"'\[\]]{6,}"#, "$1[REDACTED]"),
+            // HTTP Digest response hex digest (R4-08)
+            (#"(?i)(\bresponse\s*=\s*\\?\"?)[0-9a-fA-F]{16,}(\\?\"?)"#, "$1[REDACTED]$2"),
+            (#"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"#, "$1[REDACTED]"),
+            (#"(?i)(basic\s+)[A-Za-z0-9+/=]{8,}"#, "$1[REDACTED]"),
+            // Double-quoted Cookie / Set-Cookie (allows \u0026 and \/ escapes, V-02)
+            (#"(?i)((?<!\\)\"?(?:set-)?cookie\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            // Nested escaped Cookie / Set-Cookie (R4-08, V-02)
+            (#"(?i)(\\\"(?:set-)?cookie\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
+            // Single-quoted 'Cookie': '...' (V-02)
+            (#"(?i)('(?:set-)?cookie'\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            // Bounded unquoted Cookie / Set-Cookie rule that does NOT swallow trailing diagnostic tokens (R3-04)
+            (#"(?i)((?:set-)?cookie\s*[:=]\s*)[^\s,;\"']+(?:\s*;\s*[A-Za-z0-9._\-]+=[^\s,;\"']*)*"#, "$1[REDACTED]"),
+            // Double-quoted API key headers (allows JSON escapes like \/ and \u0026, RSEC-01)
+            (#"(?i)((?<!\\)\"?(?:x-api-key|x-goog-api-key|api-key)\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            // Nested escaped double-quoted \"x-api-key\":\"...\" (whole closing \" optional, RSEC-01)
+            (#"(?i)(\\\"(?:x-api-key|x-goog-api-key|api-key)\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
+            // Single-quoted API key headers (V-02)
+            (#"(?i)('?(?:x-api-key|x-goog-api-key|api-key)'?\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            // Unquoted API key headers (R3-04, R4-08)
+            (#"(?i)(\\?\"?(?:x-api-key|x-goog-api-key|api-key)\\?\"?\s*[:=]\s*\\?\"?)[^\s,;\"'\\]{6,}"#, "$1[REDACTED]"),
+            // Google OAuth2 access & refresh tokens
+            (#"ya29\.[A-Za-z0-9._\-]{12,}"#, "[REDACTED_OAUTH]"),
+            (#"1//[0-9A-Za-z_\-]{16,}"#, "[REDACTED_REFRESH]"),
+            // OpenAI / Google API keys / full & truncated 2-segment JWTs (R3-04)
+            (#"(?i)sk-[A-Za-z0-9_\-]{12,}"#, "[REDACTED_KEY]"),
+            (#"AIza[0-9A-Za-z_\-]{20,}"#, "[REDACTED_KEY]"),
+            (#"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]{6,})?"#, "[REDACTED_JWT]"),
+            // Double-quoted JSON sensitive keys (allows \/ and \u0026 escapes, V-02)
+            (#"(?i)((?<!\\)\"(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|secret|password|token)\"\s*:\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            // Nested escaped JSON sensitive keys (whole closing \" optional, R3-04, R4-08, V-02)
+            (#"(?i)(\\\"(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|secret|password|token)\\\"\s*:\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
+            // Single-quoted JSON/dict sensitive keys (V-02)
+            (#"(?i)('(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|secret|password|token)'\s*:\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            // Query parameters (expanded token/secret names, R4-08)
+            (#"(?i)([?&](?:key|token|access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|password|secret)=)[^&\s\"']+"#, "$1[REDACTED]"),
+            // Single-quoted bare key='value' pairs (V-02)
+            (#"(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|password)\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            // Bare sensitive key=value / key: value pairs in CLI/HTTP logs (word-bounded explicit secret names, R4-08)
+            (#"(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|password)\s*[:=]\s*\\?\"?)[^\s,&;\"'\\]{6,}"#, "$1[REDACTED]"),
+            // HTTP(S) & SOCKS (4/4a/5/5h) proxy URLs with credentials (R3-04, R4-08)
+            (#"(?i)((?:https?|socks(?:4a?|5h?))://)[^\s/]+@"#, "$1[REDACTED]@"),
+            // Emails. Bounded parts (RFC 5321: local <= 64, domain <= 253) keep the scan linear on long runs of
+            // letters/digits (S-EMAIL); no lookbehind, so an over-long local part is still masked up to its last 64 chars.
+            (#"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"#, "[REDACTED_EMAIL]")
+        ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
+
+    public static func isValidEpoch(_ seconds: Double) -> Bool {
+        seconds.isFinite && seconds > minValidEpochSeconds && seconds < maxValidEpochSeconds
+    }
+
+    /// Strips ANSI, C0/C1 controls, line separators (U+2028/U+2029), and BiDi controls,
+    /// collapses whitespace/newlines without bypassing `maxLength` (R2-05), and truncates by Character.
+    public static func sanitizeText(_ input: String, maxLength: Int) -> String {
+        guard maxLength > 0, !input.isEmpty else { return "" }
+        let withoutANSI = stripANSI(input)
+
+        var cleaned = ""
+        cleaned.reserveCapacity(min(withoutANSI.count, maxLength))
+        var count = 0
+        var lastWasSpace = true // skips leading whitespace so maxLength isn't wasted (R2-05)
+
+        for ch in withoutANSI {
+            if count >= maxLength { break }
+
+            // Check scalars inside the grapheme cluster
+            var isWhitespaceCluster = false
+            var isForbiddenControl = false
+            for scalar in ch.unicodeScalars {
+                let v = scalar.value
+                if v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D || v == 0x2028 || v == 0x2029 {
+                    isWhitespaceCluster = true
+                } else if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                    isForbiddenControl = true
+                } else if (v >= 0x202A && v <= 0x202E)
+                    || (v >= 0x2066 && v <= 0x2069)
+                    || v == 0x200E || v == 0x200F || v == 0x061C
+                {
+                    isForbiddenControl = true
+                }
+            }
+
+            if isForbiddenControl {
+                continue
+            }
+            if isWhitespaceCluster {
+                if !lastWasSpace {
+                    cleaned.append(" ")
+                    count += 1
+                    lastWasSpace = true
+                }
+                continue
+            }
+
+            cleaned.append(ch)
+            count += 1
+            lastWasSpace = false
+        }
+
+        if cleaned.last == " " {
+            cleaned.removeLast()
+        }
+        return cleaned
+    }
+
+    public static func stripANSI(_ input: String) -> String {
+        guard input.contains("\u{1B}") else { return input }
+        var result = input
+        if let csiRegex {
+            let range = NSRange(result.startIndex..., in: result)
+            result = csiRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        if let oscRegex {
+            let range = NSRange(result.startIndex..., in: result)
+            result = oscRegex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        }
+        return result.replacingOccurrences(of: "\u{1B}", with: "")
+    }
+
+    /// Upper bound on what the redaction rules scan (S-EMAIL): output is at most `maxLength` characters, so anything
+    /// this far in can only matter after very large redactions, while scanning it would cost time on hostile output.
+    static let maxRedactionInputLength = 64 * 1024
+
+    public static func redactSensitiveInfo(_ input: String, maxLength: Int = 280) -> String {
+        var text = stripANSI(input)
+        if text.count > maxRedactionInputLength {
+            text = String(text.prefix(maxRedactionInputLength))
+        }
+        // Case-insensitive home path redaction for APFS (R2-07).
+        let home = NSHomeDirectory()
+        if !home.isEmpty {
+            text = text.replacingOccurrences(of: home, with: "~", options: .caseInsensitive)
+        }
+        if let userDirRegex {
+            let range = NSRange(text.startIndex..., in: text)
+            text = userDirRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "/Users/[USER]")
+        }
+        for (regex, template) in redactionRules {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
+        }
+        return sanitizeText(text, maxLength: maxLength)
+    }
+}
+
+// MARK: - Formatting Helpers (Overflow & NaN Safe)
+
+public enum QuotaFormatter {
+    private static let maxSafeIntervalSeconds: Double = 365.0 * 100.0 * 86_400.0
+
+    private static func safeDeltaSeconds(_ raw: TimeInterval) -> Int? {
+        guard raw.isFinite else { return nil }
+        let clamped = min(max(raw, -maxSafeIntervalSeconds), maxSafeIntervalSeconds)
+        return Int(clamped)
+    }
+
+    public static func formatCountdown(for state: QuotaResetState, now: Date = Date()) -> String {
+        switch state {
+        case .untouched:
+            return "满额"
+        case .unknown:
+            return "重置时间未知"
+        case let .scheduled(date):
+            guard Sanitizer.isValidEpoch(date.timeIntervalSince1970),
+                  let delta = safeDeltaSeconds(date.timeIntervalSince(now))
+            else {
+                return "重置时间未知"
+            }
+            if delta <= 0 {
+                return "即将重置"
+            }
+            let days = delta / 86_400
+            let hours = (delta % 86_400) / 3_600
+            let minutes = (delta % 3_600) / 60
+
+            if days > 0 {
+                return hours > 0 ? "\(days)天\(hours)小时后重置" : "\(days)天后重置"
+            }
+            if hours > 0 {
+                return minutes > 0 ? "\(hours)小时\(minutes)分后重置" : "\(hours)小时后重置"
+            }
+            return "\(max(minutes, 1))分钟后重置"
+        }
+    }
+
+    public static func formatShortCountdown(for state: QuotaResetState, now: Date = Date()) -> String {
+        switch state {
+        case .untouched:
+            return "Full"
+        case .unknown:
+            return "--"
+        case let .scheduled(date):
+            guard Sanitizer.isValidEpoch(date.timeIntervalSince1970),
+                  let delta = safeDeltaSeconds(date.timeIntervalSince(now))
+            else {
+                return "--"
+            }
+            if delta <= 0 {
+                return "Now"
+            }
+            let days = delta / 86_400
+            let hours = (delta % 86_400) / 3_600
+            let minutes = (delta % 3_600) / 60
+
+            if days > 0 {
+                return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+            }
+            if hours > 0 {
+                return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
+            }
+            return "\(max(minutes, 1))m"
+        }
+    }
+
+    /// Aligns with 30s clock timer cadence so users never see frozen second counts (R2-27).
+    public static func formatRelativeUpdated(_ date: Date?, now: Date = Date()) -> String {
+        guard let date,
+              Sanitizer.isValidEpoch(date.timeIntervalSince1970),
+              let delta = safeDeltaSeconds(now.timeIntervalSince(date))
+        else {
+            return "尚未更新"
+        }
+        if delta < 60 { return "刚刚更新" }
+        let mins = delta / 60
+        if mins < 60 { return "\(mins)分钟前" }
+        let hours = mins / 60
+        if hours < 24 { return "\(hours)小时前" }
+        return "\(hours / 24)天前"
+    }
+
+    public static func formatPlanBadge(_ planType: String?) -> String? {
+        guard let raw = planType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let clean = Sanitizer.sanitizeText(raw, maxLength: 24)
+        guard !clean.isEmpty else { return nil }
+        switch clean.lowercased() {
+        case "plus": return "Plus"
+        case "pro": return "Pro"
+        case "prolite", "pro_lite": return "Pro Lite"
+        case "promax", "pro_max": return "Pro Max"
+        case "max", "max_5x", "max_20x": return "Max"
+        case "ultra": return "Ultra"
+        case "team": return "Team"
+        case "business": return "Business"
+        case "enterprise": return "Enterprise"
+        case "free": return "Free"
+        case "go": return "Go"
+        case "edu", "edu_plus", "edu_pro": return "Edu"
+        default: return clean.capitalized
+        }
+    }
+}

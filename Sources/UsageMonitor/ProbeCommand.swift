@@ -1,0 +1,100 @@
+import Foundation
+import UsageMonitorCore
+
+/// Headless CLI verification entry (`--probe`) with sanitized terminal output
+/// and accurate non-zero exit code when any provider fails (F-20).
+enum ProbeCommand {
+    static func runAndExit() -> Never {
+        let exitCodeBox = ExitCodeBox()
+        let semaphore = DispatchSemaphore(value: 0)
+
+        Task.detached {
+            let allProviders = ProviderRegistry.makeDefaultProviders()
+            let enabledIDs = AppPreferences.loadPersistedEnabledProviders(
+                defaults: AppPreferences.probeDefaults(),
+                fallback: { AppPreferences.installedProvidersDefault() }
+            )
+            let activeProviders = allProviders.filter { enabledIDs.contains($0.id) }
+
+            var results: [(ProviderID, Result<ProviderSnapshot, Error>)] = []
+            await withTaskGroup(of: (ProviderID, Result<ProviderSnapshot, Error>).self) { group in
+                for provider in activeProviders {
+                    group.addTask {
+                        do {
+                            return (provider.id, .success(try await provider.fetch()))
+                        } catch {
+                            return (provider.id, .failure(error))
+                        }
+                    }
+                }
+                for await pair in group {
+                    results.append(pair)
+                }
+            }
+
+            if activeProviders.isEmpty {
+                print("[INFO] 当前未启用任何监控服务（可在应用菜单「监控服务」中勾选）")
+                exitCodeBox.set(0)
+                semaphore.signal()
+                return
+            }
+
+            // Print in deterministic provider order.
+            var anyFailed = false
+            for provider in allProviders {
+                guard enabledIDs.contains(provider.id) else {
+                    print("[\(provider.id.displayName) SKIPPED] 已在设置中停用（未发送请求）")
+                    continue
+                }
+                guard let match = results.first(where: { $0.0 == provider.id }) else { continue }
+                switch match.1 {
+                case let .success(snap):
+                    let badgeStr = snap.badges.map(\.text).joined(separator: " ")
+                    let suffix = badgeStr.isEmpty ? "" : " (\(Sanitizer.sanitizeText(badgeStr, maxLength: 64)))"
+                    print("[\(provider.id.displayName) OK]\(suffix)")
+                    for group in snap.groups {
+                        let cleanGroup = Sanitizer.sanitizeText(group.title, maxLength: 64)
+                        for w in group.windows {
+                            let cleanLabel = Sanitizer.sanitizeText(w.label, maxLength: 48)
+                            let countdown = QuotaFormatter.formatCountdown(for: w.resetState)
+                            print("  \(cleanGroup) | \(cleanLabel): 剩余 \(w.remainingPercent)% (\(countdown))")
+                        }
+                    }
+                case let .failure(err):
+                    anyFailed = true
+                    let cleanErr = Sanitizer.redactSensitiveInfo(err.localizedDescription, maxLength: 240)
+                    if let providerErr = err as? ProviderError,
+                       let detail = providerErr.diagnosticDetail,
+                       !detail.isEmpty
+                    {
+                        print("[\(provider.id.displayName) ERR] \(cleanErr) | \(detail)")
+                    } else {
+                        print("[\(provider.id.displayName) ERR] \(cleanErr)")
+                    }
+                }
+            }
+
+            exitCodeBox.set(anyFailed ? 1 : 0)
+            semaphore.signal()
+        }
+
+        semaphore.wait()
+        exit(exitCodeBox.get())
+    }
+}
+
+private final class ExitCodeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var code: Int32 = 1
+    func set(_ value: Int32) {
+        lock.lock()
+        code = value
+        lock.unlock()
+    }
+    func get() -> Int32 {
+        lock.lock()
+        let v = code
+        lock.unlock()
+        return v
+    }
+}

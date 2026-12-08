@@ -1,0 +1,803 @@
+import AppKit
+import SwiftUI
+import CoreGraphics
+import Darwin
+import UsageMonitorCore
+
+private let appBundleID = Sanitizer.validatedBundleIdentifier()
+private let revealNotificationName = Notification.Name("\(appBundleID).revealWidget")
+
+// MARK: - Single-Instance Guard (Atomic Kernel flock with O_CLOEXEC, R4-12)
+
+@MainActor
+private enum SingleInstanceGuard {
+    private static var lockFD: Int32 = -1
+
+    static func acquireOrNotifyExisting() -> Bool {
+        if let acquired = tryAcquireFlock() {
+            if !acquired {
+                notifyExistingInstance()
+            }
+            return acquired
+        }
+        // Fallback when Application Support is unavailable: deterministic lowest-PID arbitration avoids mutual termination.
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: appBundleID)
+        let hasOlderPeer = running.contains { $0.processIdentifier != myPID && $0.processIdentifier < myPID }
+        if hasOlderPeer {
+            notifyExistingInstance()
+            return false
+        }
+        return true
+    }
+
+    private static func tryAcquireFlock() -> Bool? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent(appBundleID, isDirectory: true)
+        var dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD < 0 && errno == ENOENT {
+            try? FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            dirFD = Darwin.open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard dirFD >= 0 else { return nil }
+        defer { Darwin.close(dirFD) }
+
+        var st = stat()
+        guard fstat(dirFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == getuid(),
+              (st.st_mode & (S_IWGRP | S_IWOTH)) == 0
+        else {
+            return nil
+        }
+
+        // Atomic BSD flock via O_EXLOCK|O_NONBLOCK + O_CLOEXEC so child CLI processes never inherit the lock fd (R4-12).
+        let fd = Darwin.openat(
+            dirFD,
+            ".instance.lock",
+            O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK,
+            0o600
+        )
+        if fd >= 0 {
+            lockFD = fd
+            return true
+        }
+        if errno == EWOULDBLOCK || errno == EAGAIN {
+            return false
+        }
+        return nil
+    }
+
+    private static func notifyExistingInstance() {
+        DistributedNotificationCenter.default().postNotificationName(
+            revealNotificationName,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+}
+
+// MARK: - AppDelegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var preferences: AppPreferences!
+    private var store: UsageStore!
+    private var uiState: WidgetUIState!
+    private var widgetWindow: DesktopWidgetWindow?
+    private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
+    private var isStatusMenuOpen = false
+    private var statusMenuHeaderItem: NSMenuItem?
+    private var statusMenuRefreshItem: NSMenuItem?
+    private var statusMenuInfoItems: [NSMenuItem] = []
+    private let statusBarIcon: NSImage? = {
+        let img = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "AI 用量监测")
+        img?.isTemplate = true
+        return img
+    }()
+    private let statusBarFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+    private var lastStatusBarKey: String?
+    private var systemObservers: [NSObjectProtocol] = []
+
+    // Orthogonal environment activity state (R3-07: lock screen / dark wake never falsely resume polling).
+    private var isSystemAsleep = false
+    private var isDisplayAsleep = false
+    private var isScreenLocked = false
+    private var isSessionResigned = false
+    private var wasEnvironmentInactive = false
+
+    private static let refreshSpinPeriodSeconds: TimeInterval = RefreshSpinTiming.periodSeconds
+
+    private var lastRevealTimestamp: Date = .distantPast
+    private var wakeRefreshTask: Task<Void, Never>?
+    private var pendingWakeRetryProviders: Set<ProviderID> = []
+    private var perProviderWakeRetryTasks: [ProviderID: Task<Void, Never>] = [:]
+    private var manualRefreshProviders: Set<ProviderID> = []
+    private var refreshSpinStopTask: Task<Void, Never>?
+    private var copiedLoginTask: Task<Void, Never>?
+
+    private var isEnvironmentInactive: Bool {
+        isSystemAsleep || isDisplayAsleep || isScreenLocked || isSessionResigned
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard SingleInstanceGuard.acquireOrNotifyExisting() else {
+            NSApp.terminate(nil)
+            return
+        }
+
+        NSApp.setActivationPolicy(.accessory)
+        LegacyLaunchAtLoginCleanup.runOnce()
+
+        preferences = AppPreferences(defaultEnabledProviders: { AppPreferences.installedProvidersDefault() })
+        // Sample first-launch state BEFORE constructing DesktopWidgetWindow (init writes default anchor, R3-23).
+        let isFirstLaunch = (preferences.savedTopAnchor == nil)
+
+        store = UsageStore(preferences: preferences, autoStartTimers: false)
+        uiState = WidgetUIState()
+
+        let rootView = WidgetView(
+            store: store,
+            uiState: uiState,
+            onRefreshAll: { [weak self] in
+                self?.handleRefresh()
+            },
+            onRefreshProvider: { [weak self] id in
+                self?.handleRefreshProvider(id)
+            },
+            onSetAllProvidersEnabled: { [weak self] enabled in
+                self?.setAllProvidersEnabled(enabled)
+            },
+            onMenuAction: { [weak self] action in
+                self?.performMenuAction(action)
+            },
+            onCopyLoginCommand: { [weak self] id, command in
+                self?.copyLoginCommandToPasteboard(for: id, command: command)
+            },
+            onContentSizeChanged: { [weak self] size in
+                DispatchQueue.main.async {
+                    self?.widgetWindow?.updateContentSize(size)
+                }
+            }
+        )
+
+        widgetWindow = DesktopWidgetWindow(
+            rootView: rootView,
+            preferences: preferences,
+            uiState: uiState
+        )
+
+        // BL-007: the widget's own "监控服务" menus re-check installed CLIs as they open, like the menu bar's.
+        widgetWindow?.onPointerDown = { [weak self] in
+            self?.store.refreshInstalledProviders()
+        }
+
+        preferences.onPinModeChanged = { [weak self] mode in
+            self?.widgetWindow?.applyPinMode(mode)
+        }
+        preferences.onMenuBarDisplayChanged = { [weak self] in
+            self?.updateStatusItemAppearance(force: true)
+            self?.reconcileTimerLifecycle(refreshIfStale: true)
+        }
+        store.onStatusSummaryChanged = { [weak self] in
+            guard let self else { return }
+            self.syncRefreshSpinState()
+            self.updateStatusItemAppearance()
+            self.updateOpenStatusMenuIfNeeded()
+        }
+        store.onProviderRefreshCompleted = { [weak self] id, error in
+            self?.handleProviderRefreshCompleted(id: id, error: error)
+        }
+
+        setupStatusItem()
+        setupLifecycleObservers()
+
+        widgetWindow?.applyVisibility(
+            preferences.isWidgetVisible,
+            revealTemporarily: preferences.isWidgetVisible && isFirstLaunch
+        )
+        reconcileTimerLifecycle(refreshIfStale: false)
+
+        if preferences.isWidgetVisible || preferences.showPercentInMenuBar {
+            store.refreshAll(force: true)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        setWidgetVisible(true, revealTemporarily: true)
+        return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        wakeRefreshTask?.cancel()
+        cancelAllWakeRetries()
+        refreshSpinStopTask?.cancel()
+        copiedLoginTask?.cancel()
+        for obs in systemObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        systemObservers.removeAll()
+        store?.shutdown()
+    }
+
+    // MARK: - Unified Timer & Environment Lifecycle (R3-07, R4-10, R4-11)
+
+    private func cancelAllWakeRetries() {
+        pendingWakeRetryProviders.removeAll()
+        for task in perProviderWakeRetryTasks.values {
+            task.cancel()
+        }
+        perProviderWakeRetryTasks.removeAll()
+    }
+
+    /// Reconciles edge-triggered sleep/lock flags against live macOS CoreGraphics truth (R4-10).
+    /// ONLY invoked on positive wake/unlock notifications and explicit user actions—never inside enter-sleep callbacks.
+    private func reconcileEnvironmentFromSystemTruth() {
+        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any] {
+            let locked = (dict["CGSSessionScreenIsLocked"] as? Bool)
+                ?? ((dict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false)
+            isScreenLocked = locked
+
+            if let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool)
+                ?? (dict[kCGSessionOnConsoleKey as String] as? NSNumber)?.boolValue
+            {
+                isSessionResigned = !onConsole
+            }
+        }
+
+        var activeDisplays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var displayCount: UInt32 = 0
+        if CGGetActiveDisplayList(UInt32(activeDisplays.count), &activeDisplays, &displayCount) == .success,
+           displayCount > 0
+        {
+            let anyDisplayAwake = activeDisplays.prefix(Int(displayCount)).contains { CGDisplayIsAsleep($0) == 0 }
+            if anyDisplayAwake {
+                isDisplayAsleep = false
+            }
+        } else if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+            isDisplayAsleep = false
+        }
+
+        if !isScreenLocked && !isSessionResigned && !isDisplayAsleep {
+            isSystemAsleep = false
+        }
+        handleEnvironmentStateChanged()
+    }
+
+    private func reconcileTimerLifecycle(refreshIfStale: Bool) {
+        if isEnvironmentInactive {
+            store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
+            return
+        }
+        let clockActive = preferences.isWidgetVisible
+        let refreshActive = preferences.isWidgetVisible || preferences.showPercentInMenuBar
+        store.updateTimerLifecycle(
+            clockActive: clockActive,
+            refreshActive: refreshActive,
+            refreshIfStale: refreshIfStale
+        )
+    }
+
+    private func handleEnvironmentStateChanged() {
+        let nowInactive = isEnvironmentInactive
+        if nowInactive && !wasEnvironmentInactive {
+            wasEnvironmentInactive = true
+            wakeRefreshTask?.cancel()
+            cancelAllWakeRetries()
+            manualRefreshProviders.removeAll()
+            refreshSpinStopTask?.cancel()
+            refreshSpinStopTask = nil
+            uiState.isRefreshIconSpinning = false
+            uiState.refreshSpinStartedAt = nil
+            uiState.refreshSpinEndDate = nil
+            widgetWindow?.setBackdropActive(false)
+            store.cancelInFlightRefreshes()
+            reconcileTimerLifecycle(refreshIfStale: false)
+        } else if !nowInactive && wasEnvironmentInactive {
+            wasEnvironmentInactive = false
+            scheduleDebouncedWakeResume()
+        }
+    }
+
+    private func setWidgetVisible(_ visible: Bool, revealTemporarily: Bool = false) {
+        if visible {
+            reconcileEnvironmentFromSystemTruth()
+        }
+        preferences.isWidgetVisible = visible
+        widgetWindow?.applyVisibility(visible, revealTemporarily: revealTemporarily)
+        reconcileTimerLifecycle(refreshIfStale: visible)
+    }
+
+    // MARK: - Power, Lock, Session & Single-Instance Reveal Observers (R3-07)
+
+    private func setupLifecycleObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let distCenter = DistributedNotificationCenter.default()
+
+        systemObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isSystemAsleep = true
+                    self?.handleEnvironmentStateChanged()
+                }
+            }
+        )
+        systemObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isSystemAsleep = false
+                    self?.reconcileEnvironmentFromSystemTruth()
+                }
+            }
+        )
+        systemObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isDisplayAsleep = true
+                    self?.handleEnvironmentStateChanged()
+                }
+            }
+        )
+        systemObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isDisplayAsleep = false
+                    self?.reconcileEnvironmentFromSystemTruth()
+                }
+            }
+        )
+        systemObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isSessionResigned = true
+                    self?.handleEnvironmentStateChanged()
+                }
+            }
+        )
+        systemObservers.append(
+            wsCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isSessionResigned = false
+                    self?.reconcileEnvironmentFromSystemTruth()
+                }
+            }
+        )
+        systemObservers.append(
+            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isScreenLocked = true
+                    self?.handleEnvironmentStateChanged()
+                }
+            }
+        )
+        systemObservers.append(
+            distCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isScreenLocked = false
+                    self?.reconcileEnvironmentFromSystemTruth()
+                }
+            }
+        )
+
+        systemObservers.append(
+            distCenter.addObserver(forName: revealNotificationName, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let now = Date()
+                    guard now.timeIntervalSince(self.lastRevealTimestamp) >= 2.0 else { return }
+                    self.lastRevealTimestamp = now
+                    self.reconcileEnvironmentFromSystemTruth()
+                    self.setWidgetVisible(true, revealTemporarily: true)
+                }
+            }
+        )
+    }
+
+    private func scheduleDebouncedWakeResume() {
+        widgetWindow?.setBackdropActive(true)
+        updateStatusItemAppearance(force: true)
+        reconcileTimerLifecycle(refreshIfStale: false)
+        wakeRefreshTask?.cancel()
+        cancelAllWakeRetries()
+        wakeRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard let self, !Task.isCancelled, !self.isEnvironmentInactive else { return }
+            // Trigger stale refresh first, then arm one-shot retry only for enabled providers actually refreshing (R4-11).
+            self.reconcileTimerLifecycle(refreshIfStale: true)
+            self.pendingWakeRetryProviders = Set(
+                self.store.enabledProviderOrder.filter { self.store.state(for: $0).isRefreshing }
+            )
+        }
+    }
+
+    private func handleProviderRefreshCompleted(id: ProviderID, error: ProviderError?) {
+        let wasManualRefresh = manualRefreshProviders.remove(id) != nil
+
+        // Clear expanded error state once provider recovers (REG-UX-3).
+        if error == nil {
+            if uiState.expandedErrorProviderID == id {
+                uiState.expandedErrorProviderID = nil
+            }
+        } else if wasManualRefresh,
+                  store.isProviderEnabled(id),
+                  store.state(for: id).snapshot != nil,
+                  uiState.expandedErrorProviderID == nil
+        {
+            // Surface cached-provider failure immediately after an explicit manual refresh so the user sees what failed.
+            uiState.expandedErrorProviderID = id
+        }
+
+        guard store.isProviderEnabled(id), pendingWakeRetryProviders.remove(id) != nil else { return }
+        guard let error,
+              (error.kind == .networkFailure || error.kind == .timeout),
+              !isEnvironmentInactive
+        else {
+            return
+        }
+        perProviderWakeRetryTasks[id]?.cancel()
+        perProviderWakeRetryTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5.5))
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isEnvironmentInactive,
+                  (self.preferences.isWidgetVisible || self.preferences.showPercentInMenuBar)
+            else { return }
+            self.perProviderWakeRetryTasks[id] = nil
+            self.store.refreshProvider(id, force: false)
+        }
+    }
+
+    // MARK: - Status Bar
+
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusItemAppearance(force: true)
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        statusMenu = menu
+        statusItem?.menu = menu
+    }
+
+    private func updateStatusItemAppearance(force: Bool = false) {
+        guard let button = statusItem?.button else { return }
+        let summary = store.menuBarSummaryText
+        let showPercent = preferences.showPercentInMenuBar
+        let renderKey = "\(showPercent)|\(summary)"
+        if !force && lastStatusBarKey == renderKey {
+            return
+        }
+        lastStatusBarKey = renderKey
+
+        let image = statusBarIcon
+        if button.image !== image {
+            button.image = image
+        }
+        button.toolTip = "AI 用量监测（5小时额度）：\(summary)"
+
+        if showPercent {
+            button.imagePosition = image != nil ? .imageLeading : .noImage
+            let text = (image != nil ? " " : "") + summary
+            button.attributedTitle = NSAttributedString(
+                string: text,
+                attributes: [.font: statusBarFont]
+            )
+        } else if image != nil {
+            button.imagePosition = .imageOnly
+            button.attributedTitle = NSAttributedString()
+            button.title = ""
+        } else {
+            button.imagePosition = .noImage
+            button.attributedTitle = NSAttributedString()
+            button.title = "用量"
+        }
+        button.sizeToFit()
+        button.needsLayout = true
+        button.needsDisplay = true
+    }
+
+    private func syncRefreshSpinState() {
+        if store.isAnyRefreshing {
+            refreshSpinStopTask?.cancel()
+            refreshSpinStopTask = nil
+            uiState.refreshSpinEndDate = nil
+            if !uiState.isRefreshIconSpinning || uiState.refreshSpinStartedAt == nil {
+                uiState.refreshSpinStartedAt = Date()
+                uiState.isRefreshIconSpinning = true
+            }
+        } else if uiState.isRefreshIconSpinning {
+            guard uiState.refreshSpinEndDate == nil else { return }
+            let start = uiState.refreshSpinStartedAt ?? Date()
+            let elapsed = max(0, Date().timeIntervalSince(start))
+            let completedRevs = max(1.0, ceil(elapsed / Self.refreshSpinPeriodSeconds))
+            let endDate = start.addingTimeInterval(completedRevs * Self.refreshSpinPeriodSeconds)
+            uiState.refreshSpinEndDate = endDate
+
+            refreshSpinStopTask?.cancel()
+            refreshSpinStopTask = Task { @MainActor [weak self] in
+                let wait = max(0, endDate.timeIntervalSinceNow)
+                if wait > 0 {
+                    try? await Task.sleep(for: .seconds(wait))
+                }
+                guard let self, !Task.isCancelled, !self.store.isAnyRefreshing else { return }
+                self.uiState.isRefreshIconSpinning = false
+                self.uiState.refreshSpinStartedAt = nil
+                self.uiState.refreshSpinEndDate = nil
+                self.refreshSpinStopTask = nil
+            }
+        }
+    }
+
+    // MARK: - Dynamic Menu Bar Menu
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusMenu {
+            isStatusMenuOpen = true
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === statusMenu {
+            isStatusMenuOpen = false
+            statusMenuHeaderItem = nil
+            statusMenuRefreshItem = nil
+            statusMenuInfoItems.removeAll()
+        }
+    }
+
+    private func buildStatusMenuInfoItems() -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        if store.enabledProviderOrder.isEmpty {
+            let emptyItem = NSMenuItem(title: "  未选择监控服务（可在下方「监控服务」勾选）", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            items.append(emptyItem)
+        } else {
+            for id in store.enabledProviderOrder {
+                let st = store.state(for: id)
+                if let snap = st.snapshot, !snap.groups.isEmpty {
+                    for group in snap.groups {
+                        let parts = group.windows.map { "\($0.shortLabel) \($0.remainingPercent)%" }.joined(separator: " · ")
+                        let label = snap.groups.count > 1 ? group.title : id.displayName
+                        let item = NSMenuItem(title: "  \(label)：\(parts)", action: nil, keyEquivalent: "")
+                        item.isEnabled = false
+                        items.append(item)
+                    }
+                }
+                if let err = st.status.error {
+                    let errItem = NSMenuItem(title: "  ⚠ \(err.menuSummary)", action: nil, keyEquivalent: "")
+                    if err.menuSummary != err.messageWithProviderName {
+                        errItem.toolTip = err.messageWithProviderName
+                    }
+                    errItem.isEnabled = false
+                    items.append(errItem)
+                }
+            }
+        }
+        return items
+    }
+
+    private func updateOpenStatusMenuIfNeeded() {
+        guard isStatusMenuOpen, let menu = statusMenu else { return }
+        store.refreshClockNow()
+        statusMenuHeaderItem?.title = "AI 用量监测 · \(store.headerStatusText)"
+        if let refreshItem = statusMenuRefreshItem,
+           case let .item(title, _, isEnabled, _) = AppMenuModel.refreshEntry(store: store) {
+            refreshItem.title = title
+            refreshItem.isEnabled = isEnabled
+        }
+
+        for old in statusMenuInfoItems {
+            if menu.index(of: old) != -1 {
+                menu.removeItem(old)
+            }
+        }
+        let newInfo = buildStatusMenuInfoItems()
+        let insertBase: Int
+        if let headerItem = statusMenuHeaderItem {
+            let idx = menu.index(of: headerItem)
+            insertBase = idx >= 0 ? idx + 1 : 0
+        } else {
+            insertBase = 0
+        }
+        for (offset, item) in newInfo.enumerated() {
+            menu.insertItem(item, at: insertBase + offset)
+        }
+        statusMenuInfoItems = newInfo
+        menu.update()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        reconcileEnvironmentFromSystemTruth()
+        store.refreshClockNow()
+        store.refreshInstalledProviders()
+        updateStatusItemAppearance(force: true)
+
+        menu.removeAllItems()
+
+        let header = NSMenuItem(title: "AI 用量监测 · \(store.headerStatusText)", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        statusMenuHeaderItem = header
+
+        let infoItems = buildStatusMenuInfoItems()
+        for item in infoItems {
+            menu.addItem(item)
+        }
+        statusMenuInfoItems = infoItems
+
+        menu.addItem(.separator())
+
+        let entries = AppMenuModel.entries(store: store, isWidgetVisible: widgetWindow?.isVisible == true)
+        statusMenuRefreshItem = nil
+        addSharedMenuEntries(entries, to: menu)
+    }
+
+    /// 把共享菜单清单（F-11，与小组件菜单同源）画成 NSMenu 条目。
+    private func addSharedMenuEntries(_ entries: [AppMenuEntry], to menu: NSMenu) {
+        for entry in entries {
+            switch entry {
+            case .separator:
+                menu.addItem(.separator())
+            case let .submenu(title, children):
+                let submenu = NSMenu()
+                submenu.autoenablesItems = false
+                addSharedMenuEntries(children, to: submenu)
+                let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                parent.submenu = submenu
+                menu.addItem(parent)
+            case let .item(title, action, isEnabled, isChecked):
+                let item = NSMenuItem(title: title, action: #selector(handleSharedMenuItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = SharedMenuActionBox(action)
+                item.isEnabled = isEnabled
+                if let isChecked {
+                    item.state = isChecked ? .on : .off
+                }
+                menu.addItem(item)
+                if action == .refreshAll {
+                    statusMenuRefreshItem = item
+                }
+            }
+        }
+    }
+
+    @objc private func handleSharedMenuItem(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? SharedMenuActionBox else { return }
+        performMenuAction(box.action)
+    }
+
+    /// 两端菜单的统一动作入口。
+    private func performMenuAction(_ action: AppMenuAction) {
+        switch action {
+        case .refreshAll:
+            handleRefresh()
+        case .toggleWidgetVisibility:
+            handleToggleVisibility()
+        case .toggleMenuBarPercent:
+            preferences.showPercentInMenuBar.toggle()
+        case let .toggleProvider(id):
+            setProviderEnabled(id, enabled: !store.isProviderEnabled(id))
+        case .toggleAllProviders:
+            setAllProvidersEnabled(!store.areAllProvidersEnabled)
+        case let .selectPinMode(mode):
+            preferences.pinMode = mode
+        case let .selectRefreshInterval(mins):
+            guard AppPreferences.refreshIntervalPresets.contains(mins) else { return }
+            preferences.refreshIntervalMinutes = mins
+        case .quit:
+            NSApp.terminate(nil)
+        }
+    }
+
+    // MARK: - Actions
+
+    private func handleRefresh() {
+        reconcileEnvironmentFromSystemTruth()
+        wakeRefreshTask?.cancel()
+        cancelAllWakeRetries()
+        uiState.expandedErrorProviderID = nil
+        store.refreshAll(force: false, isManual: true)
+        syncRefreshSpinState()
+        manualRefreshProviders.formUnion(
+            store.enabledProviderOrder.filter { store.state(for: $0).isRefreshing }
+        )
+    }
+
+    private func handleRefreshProvider(_ id: ProviderID) {
+        reconcileEnvironmentFromSystemTruth()
+        pendingWakeRetryProviders.remove(id)
+        perProviderWakeRetryTasks.removeValue(forKey: id)?.cancel()
+        store.refreshProvider(id, force: false, isManual: true)
+        syncRefreshSpinState()
+        if store.state(for: id).isRefreshing {
+            manualRefreshProviders.insert(id)
+        }
+    }
+
+    private func copyLoginCommandToPasteboard(for id: ProviderID, command: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        uiState.copiedLoginProviderID = id
+        copiedLoginTask?.cancel()
+        copiedLoginTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.0))
+            guard !Task.isCancelled else { return }
+            if self?.uiState.copiedLoginProviderID == id {
+                self?.uiState.copiedLoginProviderID = nil
+            }
+        }
+    }
+
+    private func handleToggleVisibility() {
+        setWidgetVisible(!(widgetWindow?.isVisible ?? false), revealTemporarily: true)
+    }
+
+    private func setProviderEnabled(_ id: ProviderID, enabled: Bool) {
+        if enabled {
+            reconcileEnvironmentFromSystemTruth()
+        } else {
+            manualRefreshProviders.remove(id)
+            pendingWakeRetryProviders.remove(id)
+            perProviderWakeRetryTasks.removeValue(forKey: id)?.cancel()
+            if uiState.expandedErrorProviderID == id {
+                uiState.expandedErrorProviderID = nil
+            }
+            if uiState.copiedLoginProviderID == id {
+                uiState.copiedLoginProviderID = nil
+            }
+        }
+        let shouldRefreshNow = !isEnvironmentInactive && (preferences.isWidgetVisible || preferences.showPercentInMenuBar)
+        store.setProviderEnabled(id, enabled: enabled, refreshIfEnabled: shouldRefreshNow)
+        reconcileTimerLifecycle(refreshIfStale: false)
+        syncRefreshSpinState()
+        updateStatusItemAppearance(force: true)
+    }
+
+    private func setAllProvidersEnabled(_ enabled: Bool) {
+        if enabled {
+            reconcileEnvironmentFromSystemTruth()
+        } else {
+            manualRefreshProviders.removeAll()
+            pendingWakeRetryProviders.removeAll()
+            cancelAllWakeRetries()
+            uiState.expandedErrorProviderID = nil
+            uiState.copiedLoginProviderID = nil
+        }
+        let shouldRefreshNow = enabled && !isEnvironmentInactive && (preferences.isWidgetVisible || preferences.showPercentInMenuBar)
+        store.setAllProvidersEnabled(enabled, refreshNewlyEnabled: shouldRefreshNow)
+        reconcileTimerLifecycle(refreshIfStale: false)
+        syncRefreshSpinState()
+        updateStatusItemAppearance(force: true)
+    }
+
+}
+
+/// NSMenuItem.representedObject 需要对象类型，用来携带共享菜单动作。
+private final class SharedMenuActionBox: NSObject {
+    let action: AppMenuAction
+    init(_ action: AppMenuAction) { self.action = action }
+}
+
+// MARK: - Entry Point
+
+signal(SIGPIPE, SIG_IGN)
+
+if CommandLine.arguments.contains("--probe") {
+    ProbeCommand.runAndExit()
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

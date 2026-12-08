@@ -1,0 +1,21 @@
+# Build & SwiftPM artifacts
+.build/
+.build-app/
+.swiftpm/
+dist/
+*.app
+*.dSYM
+
+# macOS & IDE metadata
+.DS_Store
+**/.DS_Store
+*.swp
+*~
+.vscode/
+*.xcodeproj/
+*.xcworkspace/
+
+# Local secrets & per-user agent settings (never commit)
+.env
+.env.*
+.claude/settings.local.json

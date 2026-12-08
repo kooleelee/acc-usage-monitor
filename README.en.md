@@ -1,0 +1,110 @@
+# AI Usage Monitor — a macOS desktop widget
+
+[简体中文](README.md) | English
+
+A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining quota and reset countdowns of **Codex**, **Claude Code** and **Antigravity**, both on the desktop and in the menu bar.
+
+> The app's interface is currently in **Simplified Chinese** only.
+
+## Features
+
+- **Reads the official local CLIs. You don't paste cookies or tokens.**
+  - **Codex**: the `account/rateLimits/read` JSON-RPC call of `codex app-server --stdio`. It returns the 5-hour and weekly quota, the plan and free resets.
+  - **Claude Code**: the CLI's local `/usage` command, `claude -p "/usage"`, which uses no tokens. Each run is isolated: no user settings, hooks, plugins, MCP servers or tools are loaded, and no session is saved. It reads the 5-hour, weekly and per-model (Sonnet / Opus) quota; the plan comes from `claude auth status --json`. Claude Code handles its own sign-in and token renewal.
+  - **Antigravity**: `agy usage --json`, which returns the Gemini 5-hour and weekly quota.
+- **Choose which services to monitor.** A service you switch off gets no background requests at all.
+- **Liquid Glass matrix card.** It follows the system light/dark appearance and can sit on the desktop or float above windows.
+- **Menu bar summary of the 5-hour quota**, e.g. `Codex 80% · Claude 67% · Agy 100%`.
+- **Low power use.** The timers adapt to what's shown, stop while the screen is locked or the Mac sleeps, and refresh after wake. The app refreshes once on its own after a quota resets.
+
+## Requirements and installation
+
+- **macOS 14 or later, Apple silicon (M-series) only.**
+- **At least one CLI installed and signed in.**
+  - Codex: `codex`; sign in with `codex login`.
+  - Claude Code: `claude`; sign in with `claude auth login`.
+  - Antigravity: `agy`.
+- **Install the CLIs in a common location.** Apps opened from Finder or the Dock don't see the PATH set in your shell, so the app only looks in these places:
+  - `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.volta/bin`
+  - `~/.asdf/shims`, `~/.local/share/mise/shims`, `~/Library/pnpm`, `~/.bun/bin`
+  - Node versions managed by nvm or fnm
+  - `~/.claude/local`
+  - the folder bundled with the Antigravity app
+
+  If a native binary lives elsewhere (for example MacPorts' `/opt/local/bin`), symlink it: `ln -s "$(which codex)" ~/.local/bin/codex`. This isn't recommended for npm-installed CLIs, which may then fail to find `node`.
+- **First launch.** Only services whose CLI is installed are switched on. The others are marked 「（未安装）」 (not installed) in the 「监控服务」 (Services) menu; see [Where the menu is](#where-the-menu-is). If you install a CLI later, either tick it in that menu, or quit and reopen the app. Once you have picked services yourself, your choice always wins.
+- **Proxy.** An HTTP/HTTPS proxy set in System Settings → Network → Proxies is passed to the CLIs. PAC files and SOCKS proxies are not; for those, configure the proxy in the CLI itself.
+
+### Install
+
+1. Download `UsageMonitor-vX.Y.Z-macOS-arm64.zip` from the [Releases page](https://github.com/kooleelee/ai-usage-monitor/releases/latest), unzip it, and drag 「AI用量监测」 into Applications.
+2. **First open.** The app has no paid Apple Developer ID signature, so macOS says it can't be opened or verified. This is expected:
+   1. Click **Done** (on macOS 14, **Cancel**). Do **not** click Move to Trash.
+   2. Open System Settings → Privacy & Security. Near the bottom you'll see that 「AI用量监测」 was blocked; click **Open Anyway**. When asked again, click **Open Anyway** and enter your login password.
+   3. After that it opens normally.
+3. The widget appears at the top right of the desktop, and the menu bar shows each service's 5-hour quota.
+
+### Where the menu is
+
+Click the menu bar icon, right-click the widget, or click 「···」 at the widget's bottom right. All three open the same menu. The labels are in Chinese:
+
+| Menu item | Meaning |
+|---|---|
+| 立即刷新 / 正在刷新… | Refresh now / Refreshing… |
+| 隐藏桌面小组件 / 显示桌面小组件 | Hide / show the desktop widget |
+| 隐藏菜单栏额度 / 显示菜单栏额度 | Hide / show the quota in the menu bar |
+| 监控服务 | Services to monitor (「（未安装）」 = CLI not installed) |
+| 监控服务 → 全部开启 | Services → Enable all (click again to turn all off) |
+| 窗口层级 → 贴在桌面（窗口下方）/ 始终置顶（窗口上方） | Window level → on the desktop (below windows) / always on top (above windows) |
+| 自动刷新频率 → 每 N 分钟 | Auto-refresh → every N minutes |
+| 退出 | Quit |
+
+## Build, test and run
+
+The project builds with the Command Line Tools alone; Xcode is not needed.
+
+```bash
+TMPDIR=/tmp ./scripts/build_app.sh   # unit tests (Swift Testing) + release build + code-signature check
+open dist/AI用量监测.app
+```
+
+Check every enabled data source from the command line:
+
+```bash
+./dist/AI用量监测.app/Contents/MacOS/UsageMonitor --probe
+```
+
+It exits with `0` when every enabled source works, and `1` with redacted diagnostics otherwise.
+
+## Known limitations
+
+- **Claude may show stale data while offline.** When offline or rate-limited, the Claude Code CLI returns a local snapshot up to an hour old as if it were fresh; nothing in its output tells the two apart. The widget then shows it as just updated, and the per-model weekly rows disappear for a while.
+- **Claude usage under 1% shows `Full`.** The CLI rounds usage down, so it can't be told apart from a full quota.
+
+## Privacy
+
+- **The app itself makes no network requests.** It collects and uploads nothing and has no analytics. All quota data comes from the official CLIs already signed in on your Mac:
+  - Codex: `codex app-server --stdio`, calling only the rate-limit read.
+  - Claude Code: `claude -p "/usage"` (a local command that costs no tokens; if a Claude Code version ever hands it to the model instead, the app pauses automatic queries as soon as it notices, so at most one query is spent) and `claude auth status --json` (only the sign-in state and plan are parsed; e-mail and other fields are neither parsed nor stored).
+  - Antigravity: `agy usage --json`.
+- Those CLIs contact their own official servers as they normally do. The app doesn't change that, except that it turns off Claude Code's error reporting and auto-update for its own queries.
+- **No credentials are read**, the Keychain is never touched, and you never enter accounts, cookies or keys. This holds since v1.3.0; earlier versions read Claude's credentials directly (see the [CHANGELOG](CHANGELOG.md)).
+- The CLIs get only an allow-listed set of environment variables (such as `HOME`, `PATH` and proxy settings). Other variables in your shell, such as API keys, are not passed on.
+- Local data, none of it account information:
+  - a quota cache and a single-instance lock file in the app's folder under `~/Library/Application Support/`, readable by your user only;
+  - UI settings (enabled services, refresh interval, window level and position) in the system preferences;
+  - an empty private temporary folder used when querying Claude.
+- Sensitive values in system logs are marked private. Error messages are redacted before display: e-mail addresses, user names in paths and tokens are removed.
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+### About the AI-collaboration documents
+
+This project was built and is maintained by a non-technical product owner working with AI coding assistants. `AGENTS.md`, `CLAUDE.md` and the playbooks, audit templates and backlog under `docs/` are working rules written for those assistants. Codex, Claude Code and Antigravity load them automatically. They are in Chinese. Users and contributors don't need to read them. If you develop with an AI assistant yourself, they make it follow this project's build, test and security rules.
+
+## License and disclaimer
+
+- Released under the [MIT License](LICENSE).
+- This is a personal open-source project. It is not affiliated with OpenAI, Anthropic or Google. Codex, Claude, Claude Code, Gemini and Antigravity are trademarks of their respective owners. Quota figures shown by the official services are authoritative.
