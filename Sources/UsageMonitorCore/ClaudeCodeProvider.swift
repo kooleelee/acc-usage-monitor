@@ -339,7 +339,11 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
 
         let stderrText = String(data: stderr, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let snippet = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+        // Keep the raw text (capped at the redaction input limit) for classification: redacting first would mask
+        // keywords such as `invalid_grant` / `expired` sitting in a `token: …` value and turn a login problem into a
+        // generic failure (RR-SEC-01). ProviderError.init redacts the whole text once before shortening it to 280,
+        // so a key cut at the display limit still never leaks (SEC-B19-02).
+        let snippet = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Sanitizer.maxRedactionInputLength))
 
         // The CLI answered normally but printed no quota line: it could not fetch usage and had no recent snapshot.
         let noUsageData = exitCode == 0 && dto != nil && dto?.isError != true && !hasUsedPercent(text)
@@ -378,7 +382,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             detail = String(
                 (String(data: stdout, encoding: .utf8) ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(400)
+                    .prefix(Sanitizer.maxRedactionInputLength)
             )
         }
         if detail.isEmpty {

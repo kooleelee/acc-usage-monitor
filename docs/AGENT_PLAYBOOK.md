@@ -37,17 +37,23 @@
 | `Sources/UsageMonitorCore/WindowGeometry.swift` | 纯函数多屏可见区域夹取与右上角默认停靠计算 |
 | `Sources/UsageMonitor/main.swift` | `SingleInstanceGuard`（`O_EXLOCK|O_CLOEXEC`）、`AppDelegate`、四态休眠/锁屏/唤醒重试、菜单栏项 |
 | `Sources/UsageMonitor/DesktopWindow.swift` | `DesktopWidgetWindow`（borderless 非激活面板、5pt 显式拖拽、右缘贴靠锚点守卫）与 `WidgetUIState` |
-| `Sources/UsageMonitor/WidgetView.swift` | C1 macOS Liquid Glass 矩阵卡片（**严禁 `@State`**、零 `GeometryReader`） |
+| `Sources/UsageMonitor/WidgetView.swift` | C1 macOS Liquid Glass 标准 / 极简卡片（**严禁 `@State`**、零 `GeometryReader`，固定列宽见 `CardMetrics`） |
+| `Sources/UsageMonitor/ProviderMarks.swift` | 三家自绘矢量图标（小组件 SwiftUI 形状 + 菜单栏横条 `MenuBarStripRenderer`） |
+| `Sources/UsageMonitorCore/QuotaPresentation.swift` | 五档颜色 `QuotaTier`、格子样式（被卡住 / 旧数据）、卡片样式与菜单栏横条数据（`BL-019`，有单测） |
 | `Sources/UsageMonitor/ProbeCommand.swift` | 命令行 `--probe` 自检入口（遵循已启用服务配置并输出脱敏诊断） |
 | `Sources/UsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
 | `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用） |
-| `Tests/UsageMonitorCoreTests/UsageMonitorCoreTests.swift` | 全量 Swift Testing 单元测试套件（83 项，含真实子进程、脱敏、BL-001/003/004/010/012/015 与全量审计 F-02～F-05 回归） |
+| `Tests/UsageMonitorCoreTests/UsageMonitorCoreTests.swift` | 全量 Swift Testing 单元测试套件（94 项，含真实子进程、脱敏、BL-001/003/004/010/012/015 与全量审计 F-02～F-05 回归） |
 
 ### 已确认的产品与 UI 设计约束（迭代时严禁回退）
-- **C1 macOS Liquid Glass 矩阵样式**：三家服务统一采用 `剩余额度 | 5小时 | 每周` 同排双格矩阵；仅保留标准视图并直接跟随 macOS 系统明暗外观；格内使用约 20% 轻雾面底色 + `2.5pt` 底部精细进度线 + **极简英文倒计时**（`4h 34m` / `3d 6h` / `Full` / `Now`），核心百分比数字须 `.fixedSize(horizontal: true, vertical: false).layoutPriority(2)` 保证永不截断。
-- **三家单行卡片对齐**：**Antigravity** 仅保留 `Gemini` 单行额度（彻底移除 `Claude/GPT` 展示与业务逻辑），菜单栏下拉与桌面小组件均与 Codex、Claude Code 保持单行对齐样式；**严禁在服务/分组旁添加 `info.circle` 信息图标或展开模型列表**。
-- **菜单栏与服务徽章**：菜单栏统一采用无歧义短前缀 `Codex XX% · Claude XX% · Agy XX%` 且**仅展示 5 小时剩余额度**（禁止缩回单字母 `C`/`A`）；各服务旁统一保留订阅类型与重置次数等徽章（如 `Plus · ↻×2`、`Max · 5×`、`Gemini`）。
-- **服务开关与刷新状态语义**：停用任意服务后，不仅隐藏 UI，必须同步取消在途请求并彻底停止该服务的后台请求与无效定时器（唯一例外：已在运行的 Claude 查询——`/usage` 及其后紧接的一次本地 `auth status`——不强制终止以免打断凭证续期，仅丢弃其结果，`BL-015`）；支持 0/1/2/3 全部组合，且 3 项全选后「全部开启」自动打钩并可再次点击反选全关；菜单栏与小组件菜单选项保持统一（两端都由 `AppMenuModel` 生成，增删菜单项只改这一处）；刷新按钮保留同色原地转圈并整圈起止对齐。
+- **C1 macOS Liquid Glass 卡片（`BL-019` 改版）**：外观直接跟随 macOS 系统明暗；菜单「卡片样式」可选「标准 / 极简」（偏好键 `usageMonitor.cardStyle`，不复用旧 `displayMode`）。
+  - **标准卡片**：表头只有 `5小时 | 每周` 两个列标题（上沿留白 14pt、距格子 9pt，不得再压紧）；每行 = 图标 + `Codex`/`Claude`/`Agy` + 两格；格内大号百分比 + **极简英文倒计时**（`4h 34m` / `3d 6h` / `Now`，满额不显示倒计时也不显示 `Full`）+ 3pt 底部进度线；Claude 的 Sonnet/Opus 等附加周额度按两格一行排在下方并带短名。核心百分比 `.fixedSize(horizontal: true, vertical: false).layoutPriority(2)`。
+  - **极简卡片**：竖排，每行只有图标 + 两个数字 + 2pt 细线，偏低/告急数字垫黄/红底，用完显示沙漏 + `2h`/`45m`/`3d`（向上取整，恢复时间只会多报不会少报）。
+  - **五档颜色只看剩余百分比，严禁加回“预计用完时间/节奏”预测**（用户明确否决：用量不均匀无法准确预测，`BL-017` 已取消）：≥50% 不上色；<50% 只把数字与进度线变黄；<30% 整格黄；<10% 整格红；0% 红色沙漏 + 多久恢复。同服务**主「每周」窗口**（组内第一个非 5 小时窗口）<10% 时，5 小时格变淡（“被卡住”，分模型周额度不参与）；刷新失败显示旧数据时整格灰色虚线框。
+  - **文字精简到极限**：不再有「剩余额度」标题、底栏、套餐/重置次数徽章（改放服务名悬停说明）；更新时间与刷新/「···」按钮只在鼠标悬停（或正在刷新）时出现在「每周」标题右侧。所有列宽固定并按最长内容（`100%`、`23h 59m`、`6d 23h`、`59分钟前`）量过，**任何文字不得换行或溢出**；改动布局后须用深浅两种外观、含用完/旧数据/未登录/附加窗口等极端状态截图核对。
+- **三家单行卡片对齐与图标**：**Antigravity** 仅保留 `Gemini` 单行额度（彻底移除 `Claude/GPT` 展示与业务逻辑），菜单栏下拉与桌面小组件均与 Codex、Claude Code 保持单行对齐样式；**严禁在服务/分组旁添加 `info.circle` 信息图标或展开模型列表**。三家图标为自绘矢量（Codex 六环绳结、Claude 不等长光芒、Gemini 蓝紫渐变内凹四角星），菜单栏与极简卡片没有文字，只靠图标区分，改图标须保证 13pt 下仍一眼可辨。
+- **菜单栏图标横条**（`BL-019` 取代 `Codex XX% · Claude XX% · Agy XX%` 文字前缀）：每个已启用服务显示「图标 + 5小时/每周」两个数字，按五档上色（深浅菜单栏均用动态颜色），用完显示沙漏 + 恢复时间，读取失败显示 `!`；悬停说明逐行写全服务名与两个额度。关闭「显示菜单栏额度」时只留图标。`menuBarSummaryText`（5 小时文字摘要）只在未选择任何服务时显示「已暂停」，其余情况仅供测试。悬停说明与读屏标签每次状态回调都要比较后更新，不能只跟横条的去重 key 走。
+- **服务开关与刷新状态语义**：停用任意服务后，不仅隐藏 UI，必须同步取消在途请求并彻底停止该服务的后台请求与无效定时器（唯一例外：已在运行的 Claude 查询——`/usage` 及其后紧接的一次本地 `auth status`——不强制终止以免打断凭证续期，仅丢弃其结果，`BL-015`）；支持 0/1/2/3 全部组合，且 3 项全选后「全部开启」自动打钩并可再次点击反选全关；菜单栏与小组件菜单选项保持统一（两端都由 `AppMenuModel` 生成，增删菜单项只改这一处；`BL-019` 新增「卡片样式 → 标准 / 极简」，位于「窗口层级」之前）；刷新按钮保留同色原地转圈并整圈起止对齐。
 
 ### 本机环境实情与性能基线（防后续误修）
 - **目录权限兼容红线**：本机 `/opt/homebrew/bin` 为 `0775`（`admin` 组 gid=80，承载 `codex` 与 `agy` Homebrew Caskroom 软链）——任何路径安全校验改动都**不得**强制要求 `0700` 或拒绝 `gid == 80`（wheel/admin）导致误杀 Homebrew CLI。

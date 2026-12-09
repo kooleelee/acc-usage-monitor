@@ -19,6 +19,8 @@ public final class AppPreferences {
         public static let anchorX = "usageMonitor.windowAnchorX"
         public static let anchorTopY = "usageMonitor.windowAnchorTopY"
         public static let hasAnchor = "usageMonitor.hasWindowAnchor"
+        /// BL-019. A new key on purpose: the legacy `usageMonitor.displayMode` may still hold the removed "compact".
+        public static let cardStyle = "usageMonitor.cardStyle"
     }
 
     private let defaults: UserDefaults
@@ -54,6 +56,14 @@ public final class AppPreferences {
         didSet {
             defaults.set(showPercentInMenuBar, forKey: Keys.menuBarPercent)
             onMenuBarDisplayChanged?()
+        }
+    }
+
+    /// BL-019：桌面卡片样式（标准 / 极简）。界面直接观察此值，窗口尺寸随内容自动收放。
+    public var cardStyle: WidgetCardStyle {
+        didSet {
+            guard cardStyle != oldValue else { return }
+            defaults.set(cardStyle.rawValue, forKey: Keys.cardStyle)
         }
     }
 
@@ -140,6 +150,7 @@ public final class AppPreferences {
     public init(defaults: UserDefaults = .standard, defaultEnabledProviders: (() -> Set<ProviderID>)? = nil) {
         self.defaults = defaults
         self.pinMode = WidgetPinMode(rawValue: defaults.string(forKey: Keys.pinMode) ?? "") ?? .desktop
+        self.cardStyle = WidgetCardStyle(rawValue: defaults.string(forKey: Keys.cardStyle) ?? "") ?? .standard
 
         if defaults.object(forKey: Keys.refreshInterval) != nil {
             self.refreshIntervalMinutes = Self.clampRefreshInterval(defaults.integer(forKey: Keys.refreshInterval))

@@ -13,8 +13,10 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
   - **Claude Code**: the CLI's local `/usage` command, `claude -p "/usage"`, which uses no tokens. Each run is isolated: no user settings, hooks, plugins, MCP servers or tools are loaded, and no session is saved. It reads the 5-hour, weekly and per-model (Sonnet / Opus) quota; the plan comes from `claude auth status --json`. Claude Code handles its own sign-in and token renewal.
   - **Antigravity**: `agy usage --json`, which returns the Gemini 5-hour and weekly quota.
 - **Choose which services to monitor.** A service you switch off gets no background requests at all.
-- **Liquid Glass matrix card.** It follows the system light/dark appearance and can sit on the desktop or float above windows.
-- **Menu bar summary of the 5-hour quota**, e.g. `Codex 80% · Claude 67% · Agy 100%`.
+- **See at a glance what needs attention.** Colour depends only on the remaining percentage, in five steps: no colour at 50% or more, a yellow number below 50%, a yellow tile below 30%, a red tile below 10%, and an hourglass with the time until recovery at 0%. When a service's weekly quota is almost gone, its 5-hour tile fades. Old data after a failed refresh gets a grey dashed border.
+- **Minimal text.** Only the `5小时 | 每周` (5-hour | weekly) column labels and `Codex` / `Claude` / `Agy`. The update time and refresh button appear on hover; the plan is in the tooltip.
+- **Two card styles** (menu 「卡片样式」): standard, or a tiny vertical mini card with only icons and numbers. The card follows the system light/dark appearance and can sit on the desktop or float above windows.
+- **Menu bar strip**: each service's icon with its 5-hour/weekly numbers, e.g. `92/28`, coloured by the same five steps.
 - **Low power use.** The timers adapt to what's shown, stop while the screen is locked or the Mac sleeps, and refresh after wake. The app refreshes once on its own after a quota resets.
 
 ## Requirements and installation
@@ -42,11 +44,11 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
    1. Click **Done** (on macOS 14, **Cancel**). Do **not** click Move to Trash.
    2. Open System Settings → Privacy & Security. Near the bottom you'll see that 「AI用量监测」 was blocked; click **Open Anyway**. When asked again, click **Open Anyway** and enter your login password.
    3. After that it opens normally.
-3. The widget appears at the top right of the desktop, and the menu bar shows each service's 5-hour quota.
+3. The widget appears at the top right of the desktop, and the menu bar shows each service's icon with its 5-hour/weekly quota.
 
 ### Where the menu is
 
-Click the menu bar icon, right-click the widget, or click 「···」 at the widget's bottom right. All three open the same menu. The labels are in Chinese:
+Click the quota strip in the menu bar, right-click the widget, or hover over the widget and click the 「···」 that appears at its top right. All three open the same menu. The labels are in Chinese:
 
 | Menu item | Meaning |
 |---|---|
@@ -55,6 +57,7 @@ Click the menu bar icon, right-click the widget, or click 「···」 at the wi
 | 隐藏菜单栏额度 / 显示菜单栏额度 | Hide / show the quota in the menu bar |
 | 监控服务 | Services to monitor (「（未安装）」 = CLI not installed) |
 | 监控服务 → 全部开启 | Services → Enable all (click again to turn all off) |
+| 卡片样式 → 标准 / 极简 | Card style → standard / mini |
 | 窗口层级 → 贴在桌面（窗口下方）/ 始终置顶（窗口上方） | Window level → on the desktop (below windows) / always on top (above windows) |
 | 自动刷新频率 → 每 N 分钟 | Auto-refresh → every N minutes |
 | 退出 | Quit |
@@ -79,7 +82,7 @@ It exits with `0` when every enabled source works, and `1` with redacted diagnos
 ## Known limitations
 
 - **Claude may show stale data while offline.** When offline or rate-limited, the Claude Code CLI returns a local snapshot up to an hour old as if it were fresh; nothing in its output tells the two apart. The widget then shows it as just updated, and the per-model weekly rows disappear for a while.
-- **Claude usage under 1% shows `Full`.** The CLI rounds usage down, so it can't be told apart from a full quota.
+- **Claude usage under 1% shows as full (100%).** The CLI rounds usage down, so it can't be told apart from a full quota.
 
 ## Privacy
 

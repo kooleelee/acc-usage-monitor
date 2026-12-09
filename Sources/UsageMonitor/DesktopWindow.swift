@@ -42,7 +42,7 @@ final class DesktopWidgetWindow: NSPanel, NSWindowDelegate {
         self.preferences = preferences
         self.uiState = uiState
 
-        let initialRect = NSRect(x: 0, y: 0, width: WidgetLayoutMetrics.standardWidth, height: 320)
+        let initialRect = NSRect(x: 0, y: 0, width: CardMetrics.standardWidth, height: 320)
         super.init(
             contentRect: initialRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -73,7 +73,7 @@ final class DesktopWidgetWindow: NSPanel, NSWindowDelegate {
         // Compute initial fittingSize BEFORE clearing `sizingOptions` (clearing beforehand yields 0x0, R3-12).
         hosting.layoutSubtreeIfNeeded()
         let initialFitting = hosting.fittingSize
-        if initialFitting.width > 100 && initialFitting.height > 60 {
+        if initialFitting.width > 60 && initialFitting.height > 30 {
             let clampedH = min(initialFitting.height, WidgetLayoutMetrics.maxCardHeight)
             setFrame(NSRect(origin: frame.origin, size: CGSize(width: initialFitting.width, height: clampedH)), display: false)
         }
@@ -250,7 +250,8 @@ final class DesktopWidgetWindow: NSPanel, NSWindowDelegate {
     }
 
     func updateContentSize(_ newSize: CGSize) {
-        guard newSize.width > 100 && newSize.height > 60 else { return }
+        // BL-019: the mini card with one service is ~139×44pt; still reject the transient 0×0 layout passes (R3-12).
+        guard newSize.width > 60 && newSize.height > 30 else { return }
         let clampedHeight = min(newSize.height, WidgetLayoutMetrics.maxCardHeight)
         let targetSize = CGSize(width: ceil(newSize.width), height: ceil(clampedHeight))
         if abs(targetSize.width - frame.width) < 0.5 && abs(targetSize.height - frame.height) < 0.5 {

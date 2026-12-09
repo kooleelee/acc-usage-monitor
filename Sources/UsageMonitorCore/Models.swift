@@ -39,27 +39,11 @@ public enum ProviderID: String, Codable, CaseIterable, Hashable, Sendable {
         }
     }
 
-    public var symbolName: String {
-        switch self {
-        case .codex: return "terminal.fill"
-        case .claudeCode: return "chevron.left.forwardslash.chevron.right"
-        case .antigravity: return "sparkles"
-        }
-    }
-
     public var accentHex: UInt32 {
         switch self {
         case .codex: return 0x10B981
         case .claudeCode: return 0xC96442
         case .antigravity: return 0x6366F1
-        }
-    }
-
-    public var secondaryAccentHex: UInt32 {
-        switch self {
-        case .codex: return 0x34D399
-        case .claudeCode: return 0xE08362
-        case .antigravity: return 0x38BDF8
         }
     }
 }
@@ -328,7 +312,9 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
     ) {
         self.provider = provider
         self.kind = kind
-        self.userMessage = userMessage
+        // userMessage is shown in tooltips, the menu-bar tooltip and VoiceOver labels; today it is only built from
+        // constants, but sanitize it like diagnosticDetail so external text can never slip in later (SEC-B19-03).
+        self.userMessage = Sanitizer.redactSensitiveInfo(userMessage, maxLength: 200)
         self.diagnosticDetail = diagnosticDetail.map { Sanitizer.redactSensitiveInfo($0, maxLength: 280) }
     }
 
@@ -500,7 +486,6 @@ public enum WidgetPinMode: String, CaseIterable, Codable, Sendable {
 }
 
 public enum WidgetLayoutMetrics {
-    public static let standardWidth: CGFloat = 396
     public static let maxCardHeight: CGFloat = 560
     public static let screenMargin: CGFloat = 22
     public static let clampMargin: CGFloat = 8
@@ -543,7 +528,24 @@ public enum Sanitizer {
         return valid ? candidate : fallback
     }
 
+    /// Sensitive key names shared by every quoted / escaped / query / bare rule so the cluster can never drift apart
+    /// again (SEC-B19-01). `_` or `-` separators (`refresh-token`, `client-secret`) and the `x-access-token` /
+    /// `x-auth-token` headers are included.
+    private static let namedSecretKeys = #"(?:access|refresh|id|auth|session)[_-]?token|api[_-]?key|client[_-]?secret|password|x-(?:access|auth)-token"#
+    /// Generic names; unquoted values need >= 12 chars so diagnostics such as `token: expired` stay readable.
+    private static let genericSecretKeys = #"secret|token"#
+    /// Optional prefix segments inside a quoted key (`"OPENAI_API_KEY"`, `'my-refresh-token'`). Each segment must end
+    /// in a separator, so matching stays linear.
+    private static let keyPrefix = #"(?:[A-Za-z0-9]+[_-])*"#
+    /// Unquoted keys may follow a prefix such as `OPENAI_` / `ANTHROPIC_`: `\b` fails there (`_` is a word char), so
+    /// only a letter or digit right before the name blocks the match.
+    private static let bareKeyStart = #"(?<![A-Za-z0-9])"#
+
     private static let redactionRules: [(NSRegularExpression, String)] = {
+        let allKeys = "(?:" + keyPrefix + ")(?:" + namedSecretKeys + "|" + genericSecretKeys + ")"
+        let bareAll = bareKeyStart + "(?:" + namedSecretKeys + "|" + genericSecretKeys + ")"
+        let bareNamed = bareKeyStart + "(?:" + namedSecretKeys + ")"
+        let bareGeneric = bareKeyStart + "(?:" + genericSecretKeys + ")"
         let specs: [(String, String)] = [
             // Go http.Header bracketed format: map[Authorization:[Bearer <tok>]] / Proxy-Authorization:[Basic <b64>] (V-02)
             (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*\[(?:[A-Za-z0-9._\-]+\s+)?)[^\]\s,;\"']{6,}"#, "$1[REDACTED]"),
@@ -585,17 +587,19 @@ public enum Sanitizer {
             (#"AIza[0-9A-Za-z_\-]{20,}"#, "[REDACTED_KEY]"),
             (#"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]{6,})?"#, "[REDACTED_JWT]"),
             // Double-quoted JSON sensitive keys (allows \/ and \u0026 escapes, V-02)
-            (#"(?i)((?<!\\)\"(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|secret|password|token)\"\s*:\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            (#"(?i)((?<!\\)\""# + allKeys + #"\"\s*:\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
             // Nested escaped JSON sensitive keys (whole closing \" optional, R3-04, R4-08, V-02)
-            (#"(?i)(\\\"(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|secret|password|token)\\\"\s*:\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
+            (#"(?i)(\\\""# + allKeys + #"\\\"\s*:\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
             // Single-quoted JSON/dict sensitive keys (V-02)
-            (#"(?i)('(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|secret|password|token)'\s*:\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            (#"(?i)('"# + allKeys + #"'\s*:\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
             // Query parameters (expanded token/secret names, R4-08)
-            (#"(?i)([?&](?:key|token|access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|password|secret)=)[^&\s\"']+"#, "$1[REDACTED]"),
+            (#"(?i)([?&](?:key|"# + allKeys + #")=)[^&\s\"']+"#, "$1[REDACTED]"),
             // Single-quoted bare key='value' pairs (V-02)
-            (#"(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|password)\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
-            // Bare sensitive key=value / key: value pairs in CLI/HTTP logs (word-bounded explicit secret names, R4-08)
-            (#"(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|api_?key|client_?secret|password)\s*[:=]\s*\\?\"?)[^\s,&;\"'\\]{6,}"#, "$1[REDACTED]"),
+            (#"(?i)("# + bareAll + #"\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            // Bare sensitive key=value / key: value pairs in CLI/HTTP logs (R4-08). Explicit names mask values >= 6 chars;
+            // the generic `token` / `secret` need >= 12 chars and skip pure numbers (`input_token: 123456789012`).
+            (#"(?i)("# + bareNamed + #"\s*[:=]\s*\\?\"?)[^\s,&;\"'\\]{6,}"#, "$1[REDACTED]"),
+            (#"(?i)("# + bareGeneric + #"\s*[:=]\s*\\?\"?)(?![0-9]+(?:[\s,&;\"'\\]|$))[^\s,&;\"'\\]{12,}"#, "$1[REDACTED]"),
             // HTTP(S) & SOCKS (4/4a/5/5h) proxy URLs with credentials (R3-04, R4-08)
             (#"(?i)((?:https?|socks(?:4a?|5h?))://)[^\s/]+@"#, "$1[REDACTED]@"),
             // Emails. Bounded parts (RFC 5321: local <= 64, domain <= 253) keep the scan linear on long runs of
@@ -773,6 +777,36 @@ public enum QuotaFormatter {
             }
             return "\(max(minutes, 1))m"
         }
+    }
+
+    /// Countdown for the narrow labelled tiles (Claude「Sonnet」「Opus」extra windows, UX-B19-01): the full short
+    /// form below 10 hours (`9h 59m`), whole hours rounded up from 10 to 24 hours (`23h 59m` -> `24h`, never `1d` next
+    /// to a main tile still showing `23h 59m`), then the short day form (`6d 23h`, same as the main tiles).
+    public static func formatLabeledCountdown(for state: QuotaResetState, now: Date = Date()) -> String? {
+        guard case let .scheduled(date) = state, Sanitizer.isValidEpoch(date.timeIntervalSince1970),
+              let delta = safeDeltaSeconds(date.timeIntervalSince(now)) else { return nil }
+        if delta >= 10 * 3_600 && delta < 86_400 {
+            return "\((delta + 3_599) / 3_600)h"
+        }
+        return formatShortCountdown(for: state, now: now)
+    }
+
+    /// BL-019: one-unit countdown for the tightest spots (menu bar strip, mini card), rounded UP so a used-up quota
+    /// never looks like it comes back sooner than it does (`1h 12m` → `2h`, `3d 15h` → `4d`, `45m` stays `45m`).
+    /// The exact time is in the tooltip. Returns nil when there is no countdown to show.
+    public static func formatCompactCountdown(for state: QuotaResetState, now: Date = Date()) -> String? {
+        guard case let .scheduled(date) = state,
+              Sanitizer.isValidEpoch(date.timeIntervalSince1970),
+              let delta = safeDeltaSeconds(date.timeIntervalSince(now))
+        else {
+            return nil
+        }
+        if delta <= 0 { return "Now" }
+        let minutes = (delta + 59) / 60
+        if minutes < 60 { return "\(max(1, minutes))m" }
+        let hours = (delta + 3_599) / 3_600
+        if hours < 24 { return "\(hours)h" }
+        return "\((delta + 86_399) / 86_400)d"
     }
 
     /// Aligns with 30s clock timer cadence so users never see frozen second counts (R2-27).

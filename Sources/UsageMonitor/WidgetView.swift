@@ -28,7 +28,108 @@ struct VisualEffectBackdrop: NSViewRepresentable {
     }
 }
 
-// MARK: - Main Widget View (C1: macOS Liquid Glass Matrix with Subtle Frosted Fill Tiles)
+// MARK: - Layout Metrics (BL-019)
+
+/// 所有宽度都是固定值并按最长内容量过（`100%`、`23h 59m`、`6d 23h`、`59分钟前`、`Claude`+异常标记），
+/// 所以全部文字单行、不换行、不溢出；视图里不需要 GeometryReader。
+enum CardMetrics {
+    // Standard card
+    static let hPad: CGFloat = 13
+    static let nameColumn: CGFloat = 86
+    static let tileWidth: CGFloat = 120
+    static let columnGap: CGFloat = 8
+    static let tileHeight: CGFloat = 46
+    static let rowGap: CGFloat = 7
+    static let headerTop: CGFloat = 14
+    static let headerHeight: CGFloat = 18
+    static let headerToTiles: CGFloat = 9
+    static let bottomPad: CGFloat = 14
+    static let tileInset: CGFloat = 10
+    static let tileRadius: CGFloat = 11
+    static let standardRadius: CGFloat = 20
+    static var standardWidth: CGFloat { hPad * 2 + nameColumn + (tileWidth + columnGap) * 2 }
+    static var headerBlock: CGFloat { headerTop + headerHeight + headerToTiles }
+    static var wideTileWidth: CGFloat { tileWidth * 2 + columnGap }
+    static var barWidth: CGFloat { tileWidth - tileInset * 2 }
+
+    // Mini card
+    static let miniHPad: CGFloat = 12
+    static let miniVPad: CGFloat = 11
+    static let miniMark: CGFloat = 15
+    static let miniCell: CGFloat = 40
+    static let miniGap: CGFloat = 10
+    static let miniRowHeight: CGFloat = 22
+    static let miniRowGap: CGFloat = 8
+    static let miniBar: CGFloat = 28
+    static let miniRadius: CGFloat = 16
+}
+
+// MARK: - Tier Palette
+
+/// 「越紧急越醒目」：正常不上色；留意只变字；偏低整格黄；告急/用完整格红；被卡住与旧数据变淡。
+struct TileColors {
+    var fill: Color
+    var border: Color
+    var number: Color
+    var countdown: Color
+    var bar: Color
+    var track: Color
+    var dashed: Bool = false
+
+    static func resolve(_ style: QuotaCellStyle, _ scheme: ColorScheme) -> TileColors {
+        let dark = scheme == .dark
+        let neutralFill = Color.primary.opacity(dark ? 0.055 : 0.045)
+        let neutralBorder = Color.primary.opacity(dark ? 0.08 : 0.07)
+        let track = Color.primary.opacity(dark ? 0.09 : 0.08)
+        let amber = Color(hex: 0xF59E0B)
+        let amberText = dark ? Color(hex: 0xFCD34D) : Color(hex: 0xA16207)
+        let amberStrongText = dark ? Color(hex: 0xFCD34D) : Color(hex: 0x92400E)
+        let red = Color(hex: 0xEF4444)
+        let redText = dark ? Color(hex: 0xFCA5A5) : Color(hex: 0xB91C1C)
+
+        switch style {
+        case .capped:
+            return TileColors(
+                fill: Color.primary.opacity(dark ? 0.03 : 0.025), border: Color.primary.opacity(0.06),
+                number: Color.primary.opacity(0.32), countdown: Color.primary.opacity(0.30),
+                bar: Color.primary.opacity(0.16), track: track
+            )
+        case .stale:
+            return TileColors(
+                fill: Color.primary.opacity(dark ? 0.03 : 0.025), border: Color.primary.opacity(dark ? 0.26 : 0.22),
+                number: Color.primary.opacity(0.34), countdown: Color.primary.opacity(0.30),
+                bar: Color.primary.opacity(0.16), track: track, dashed: true
+            )
+        case let .tier(tier):
+            switch tier {
+            case .normal:
+                return TileColors(
+                    fill: neutralFill, border: neutralBorder, number: .primary, countdown: .secondary,
+                    bar: Color.primary.opacity(dark ? 0.36 : 0.30), track: track
+                )
+            case .notice:
+                return TileColors(
+                    fill: neutralFill, border: neutralBorder, number: amberText, countdown: .secondary,
+                    bar: amber, track: track
+                )
+            case .low:
+                return TileColors(
+                    fill: amber.opacity(dark ? 0.17 : 0.14), border: amber.opacity(dark ? 0.50 : 0.45),
+                    number: amberStrongText, countdown: amberStrongText.opacity(0.85),
+                    bar: amber, track: amber.opacity(0.18)
+                )
+            case .critical, .exhausted:
+                return TileColors(
+                    fill: red.opacity(dark ? 0.19 : 0.11), border: red.opacity(dark ? 0.55 : 0.45),
+                    number: redText, countdown: redText.opacity(0.85),
+                    bar: red, track: red.opacity(tier == .exhausted ? 0.35 : 0.16)
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Main Widget View
 
 struct WidgetView: View {
     let store: UsageStore
@@ -45,83 +146,30 @@ struct WidgetView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var prefs: AppPreferences { store.preferences }
-    private let widgetWidth: CGFloat = WidgetLayoutMetrics.standardWidth
-    private let serviceColWidth: CGFloat = 122
-    private let tileSpacing: CGFloat = 8
-    private let tileHeight: CGFloat = 38
-    private let headerHeight: CGFloat = 36
-    private let footerHeight: CGFloat = 30
+    private var isMini: Bool { prefs.cardStyle == .mini }
+    private var cornerRadius: CGFloat { isMini ? CardMetrics.miniRadius : CardMetrics.standardRadius }
 
     private var warningTint: Color {
         colorScheme == .light ? Color(hex: 0xB45309) : Color(hex: 0xF59E0B)
     }
 
-    private var hairlineColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08)
-    }
-
     var body: some View {
-        let currentWidth = widgetWidth
-        let chromeOverhead: CGFloat = headerHeight + footerHeight + 2 // 2x 1pt hairlines
-
-        return VStack(spacing: 0) {
-            headerBar
-                .frame(height: headerHeight)
-                .padding(.horizontal, 14)
-
-            Rectangle()
-                .fill(hairlineColor)
-                .frame(height: 1)
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 9) {
-                    let activeProviders = store.enabledProviderOrder
-                    if activeProviders.isEmpty {
-                        emptyProvidersRow
-                    } else {
-                        ForEach(Array(activeProviders.enumerated()), id: \.element) { idx, providerID in
-                            providerRowBlock(providerID, index: idx)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(width: currentWidth, alignment: .leading)
-                .onGeometryChange(for: CGSize.self) { proxy in
-                    CGSize(width: currentWidth, height: proxy.size.height + chromeOverhead)
-                } action: { newSize in
-                    onContentSizeChanged(newSize)
-                }
+        Group {
+            if isMini {
+                miniCard
+            } else {
+                standardCard
             }
-            .scrollBounceBehavior(.basedOnSize)
-
-            Rectangle()
-                .fill(hairlineColor)
-                .frame(height: 1)
-
-            footerBar
-                .frame(height: footerHeight)
-                .padding(.horizontal, 14)
         }
-        .frame(width: currentWidth)
-        .frame(maxHeight: WidgetLayoutMetrics.maxCardHeight)
         .background(liquidGlassBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
                         colors: colorScheme == .dark
-                            ? [
-                                Color.white.opacity(0.28),
-                                Color.white.opacity(0.07),
-                                Color.white.opacity(0.14)
-                            ]
-                            : [
-                                Color.white.opacity(0.88),
-                                Color.black.opacity(0.06),
-                                Color.black.opacity(0.10)
-                            ],
+                            ? [Color.white.opacity(0.28), Color.white.opacity(0.07), Color.white.opacity(0.14)]
+                            : [Color.white.opacity(0.88), Color.black.opacity(0.06), Color.black.opacity(0.10)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
@@ -136,7 +184,7 @@ struct WidgetView: View {
         }
     }
 
-    // MARK: - Latest macOS Liquid Glass Surface
+    // MARK: - Liquid Glass Surface
 
     private var liquidGlassBackground: some View {
         ZStack {
@@ -149,25 +197,15 @@ struct WidgetView: View {
             // High-contrast dark obsidian / crisp light frosted tint so text never washes out on bright wallpapers.
             LinearGradient(
                 colors: colorScheme == .dark
-                    ? [
-                        Color(hex: 0x111622, opacity: 0.78),
-                        Color(hex: 0x0B0E17, opacity: 0.87)
-                    ]
-                    : [
-                        Color(hex: 0xF7F9FC, opacity: 0.78),
-                        Color(hex: 0xECF1F8, opacity: 0.86)
-                    ],
+                    ? [Color(hex: 0x111622, opacity: 0.78), Color(hex: 0x0B0E17, opacity: 0.87)]
+                    : [Color(hex: 0xF7F9FC, opacity: 0.78), Color(hex: 0xECF1F8, opacity: 0.86)],
                 startPoint: .top,
                 endPoint: .bottom
             )
 
-            // Subtle top specular Liquid Glass refraction sheen.
             VStack(spacing: 0) {
                 LinearGradient(
-                    colors: [
-                        Color.white.opacity(colorScheme == .dark ? 0.08 : 0.45),
-                        Color.clear
-                    ],
+                    colors: [Color.white.opacity(colorScheme == .dark ? 0.08 : 0.45), Color.clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -177,42 +215,68 @@ struct WidgetView: View {
         }
     }
 
-    // MARK: - Shared Column Header Bar
+    // MARK: - Standard Card
 
-    private var headerBar: some View {
-        HStack(spacing: tileSpacing) {
-            Text("剩余额度")
-                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .frame(width: serviceColWidth, alignment: .leading)
+    private var standardCard: some View {
+        let width = CardMetrics.standardWidth
+        return VStack(spacing: 0) {
+            standardHeader
+                .frame(height: CardMetrics.headerHeight)
+                .padding(.top, CardMetrics.headerTop)
+                .padding(.bottom, CardMetrics.headerToTiles)
+                .padding(.horizontal, CardMetrics.hPad)
 
-            HStack(spacing: tileSpacing) {
-                Text("5小时")
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 2)
-
-                HStack(spacing: 2) {
-                    Text("每周")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 2)
-
-                    Spacer(minLength: 2)
-
-                    HStack(spacing: 2) {
-                        HeaderIconButton(
-                            systemName: prefs.pinMode == .floating ? "pin.fill" : "pin",
-                            isActive: prefs.pinMode == .floating,
-                            reduceMotion: reduceMotion,
-                            accessibilityLabel: prefs.pinMode == .floating ? "切换为贴在桌面" : "切换为始终置顶",
-                            helpText: prefs.pinMode == .floating ? "始终置顶中（点击改为贴在桌面）" : "贴在桌面中（点击改为始终置顶）"
-                        ) {
-                            prefs.pinMode = (prefs.pinMode == .desktop) ? .floating : .desktop
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: CardMetrics.rowGap) {
+                    let active = store.enabledProviderOrder
+                    if active.isEmpty {
+                        standardEmptyRow
+                    } else {
+                        ForEach(active, id: \.self) { id in
+                            standardProviderBlock(id)
                         }
+                    }
+                }
+                .padding(.horizontal, CardMetrics.hPad)
+                .padding(.bottom, CardMetrics.bottomPad)
+                .frame(width: width, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    onContentSizeChanged(CGSize(width: width, height: height + CardMetrics.headerBlock))
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(width: width)
+        .frame(maxHeight: WidgetLayoutMetrics.maxCardHeight)
+    }
 
+    /// 列标题；鼠标悬停（或正在刷新）时，右上角出现更新时间、刷新与更多按钮，不占新位置。
+    private var standardHeader: some View {
+        let showControls = uiState.isHovering || uiState.isRefreshIconSpinning || store.isAnyRefreshing
+        let showDetails = uiState.isHovering
+        return HStack(spacing: CardMetrics.columnGap) {
+            Color.clear.frame(width: CardMetrics.nameColumn, height: 1)
+
+            columnLabel("5小时")
+                .frame(width: CardMetrics.tileWidth, alignment: .leading)
+
+            HStack(spacing: 4) {
+                columnLabel("每周")
+                Spacer(minLength: 0)
+                if showControls {
+                    HStack(spacing: 1) {
+                        if showDetails {
+                            Text(store.isAnyRefreshing ? "刷新中…" : QuotaFormatter.formatRelativeUpdated(store.oldestUpdatedAt, now: store.now))
+                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .padding(.trailing, 2)
+                                .help(store.headerStatusText)
+                        }
                         RefreshHeaderButton(
                             isSpinning: uiState.isRefreshIconSpinning,
                             spinStartDate: uiState.refreshSpinStartedAt,
@@ -227,346 +291,206 @@ struct WidgetView: View {
                         ) {
                             onRefreshAll()
                         }
+                        .layoutPriority(1)
+                        if showDetails {
+                            moreMenuButton
+                                .layoutPriority(1)
+                        }
                     }
+                    .transition(.opacity)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(width: CardMetrics.tileWidth)
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showControls)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showDetails)
     }
 
-    // MARK: - Empty State (0 Providers Selected)
+    private func columnLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.leading, CardMetrics.tileInset)
+    }
 
-    private var emptyProvidersRow: some View {
-        let radius: CGFloat = 10
-        return HStack(spacing: 8) {
-            Image(systemName: "slider.horizontal.3")
-                .font(.system(size: 12, weight: .medium))
+    private var moreMenuButton: some View {
+        Menu {
+            contextMenuItems
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("更多选项")
+        .accessibilityLabel("更多选项")
+    }
 
-            Text("未选择任何监控服务，已停止后台请求")
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+    private var standardEmptyRow: some View {
+        HStack(spacing: 8) {
+            Text("未选择监控服务")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
-
             Spacer(minLength: 4)
-
-            Button {
-                onSetAllProvidersEnabled(true)
-            } label: {
-                Text("开启全部")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .frame(minHeight: 24)
-                    .background(
-                        Capsule()
-                            .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.28 : 0.18))
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("开启全部监控服务")
+            enableAllButton
         }
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, minHeight: tileHeight, maxHeight: tileHeight)
+        .padding(.horizontal, CardMetrics.tileInset)
+        .frame(height: CardMetrics.tileHeight)
         .background(
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
+            RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
                 .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(hairlineColor, lineWidth: 0.75)
-        )
+        .help("已停止全部后台请求")
     }
 
-    // MARK: - Provider Row Blocks
-
-    @ViewBuilder
-    private func providerRowBlock(_ providerID: ProviderID, index: Int) -> some View {
-        let state = store.state(for: providerID)
-
-        if let snapshot = state.snapshot, snapshot.groups.count > 1 {
-            multiGroupProviderSection(providerID: providerID, snapshot: snapshot, state: state, showTopDivider: index > 0)
-        } else {
-            singleGroupProviderRow(providerID: providerID, state: state)
+    private var enableAllButton: some View {
+        Button {
+            onSetAllProvidersEnabled(true)
+        } label: {
+            Text("全部开启")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 9)
+                .frame(minHeight: 24)
+                .background(Capsule().fill(Color.accentColor.opacity(colorScheme == .dark ? 0.28 : 0.18)))
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("开启全部监控服务")
     }
 
     @ViewBuilder
-    private func singleGroupProviderRow(providerID: ProviderID, state: ProviderRuntimeState) -> some View {
-        let primaryColor = Color(hex: providerID.accentHex)
-        let secondaryColor = Color(hex: providerID.secondaryAccentHex)
-        let badgeSubtitle = state.snapshot?.badges.map(\.text).joined(separator: " · ") ?? ""
-        let badgeHelp = state.snapshot?.badges.compactMap { $0.helpText ?? $0.text }.joined(separator: " · ") ?? ""
-        let subtitleText: String = {
-            if providerID == .antigravity, state.snapshot != nil {
-                return badgeSubtitle.isEmpty ? "Gemini" : "Gemini · \(badgeSubtitle)"
-            }
-            return badgeSubtitle
-        }()
-        let subtitleHelp: String = {
-            if providerID == .antigravity, state.snapshot != nil {
-                return badgeHelp.isEmpty ? "Antigravity · Gemini" : "Gemini · \(badgeHelp)"
-            }
-            return badgeHelp.isEmpty ? badgeSubtitle : badgeHelp
-        }()
+    private func standardProviderBlock(_ id: ProviderID) -> some View {
+        let state = store.state(for: id)
+        let isStale = state.snapshot != nil && state.status.error != nil
 
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: tileSpacing) {
-                // Left service identity column
-                HStack(spacing: 8) {
-                    ProviderIconBadge(
-                        color: primaryColor,
-                        icon: providerID.symbolName,
-                        size: 24,
-                        colorScheme: colorScheme
-                    )
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 3) {
-                            Text(providerID.displayName)
-                                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .layoutPriority(1)
-
-                            if state.snapshot != nil, let err = state.status.error {
-                                cachedErrorToggleButton(providerID: providerID, error: err)
-                            }
+        if let snapshot = state.snapshot, !snapshot.groups.isEmpty, snapshot.groups.contains(where: { !$0.windows.isEmpty }) {
+            ForEach(Array(snapshot.groups.enumerated()), id: \.element.id) { index, group in
+                if !group.windows.isEmpty {
+                    HStack(spacing: CardMetrics.columnGap) {
+                        if index == 0 {
+                            nameCell(id, state: state)
+                        } else {
+                            subgroupNameCell(group)
                         }
-
-                        if !subtitleText.isEmpty {
-                            Text(subtitleText)
-                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .help(subtitleHelp)
-                        } else if state.isRefreshing && state.snapshot == nil {
-                            Text("读取中…")
-                                .font(.system(size: 10, weight: .regular))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        tilePair(group: group, windows: Array(group.windows.prefix(2)), isStale: isStale, showsLabel: false)
+                    }
+                    // Extra windows (e.g. Claude Sonnet / Opus weekly) sit underneath in pairs with their short label.
+                    let extras = Array(group.windows.dropFirst(2))
+                    ForEach(Array(stride(from: 0, to: extras.count, by: 2)), id: \.self) { start in
+                        HStack(spacing: CardMetrics.columnGap) {
+                            Color.clear.frame(width: CardMetrics.nameColumn, height: 1)
+                            tilePair(group: group, windows: Array(extras[start..<min(start + 2, extras.count)]), isStale: isStale, showsLabel: true)
                         }
                     }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(width: serviceColWidth, alignment: .leading)
-
-                // Right quota tiles or single-row inline error bar
-                if let group = state.snapshot?.groups.first, !group.windows.isEmpty {
-                    tilePairRow(
-                        groupTitle: group.title,
-                        windows: Array(group.windows.prefix(2)),
-                        healthyColor: primaryColor,
-                        secondaryColor: secondaryColor,
-                        showMiniLabel: false
-                    )
-                } else if let err = state.status.error {
-                    InlineErrorTile(
-                        providerName: providerID.displayName,
-                        error: err,
-                        loginCommand: err.suggestsLoginCommand ? providerID.loginHint : nil,
-                        isRetrying: state.isRefreshing,
-                        copiedLoginFeedback: uiState.copiedLoginProviderID == providerID,
-                        height: tileHeight,
-                        isCondensed: false,
-                        colorScheme: colorScheme,
-                        onRetry: { onRefreshProvider(providerID) },
-                        onCopyLoginCommand: { cmd in onCopyLoginCommand(providerID, cmd) }
-                    )
-                } else {
-                    PlaceholderTilePair(height: tileHeight, spacing: tileSpacing)
                 }
             }
-
-            // Extra windows (e.g. Claude Code Sonnet / Opus weekly buckets) rendered cleanly in aligned row below.
-            if let group = state.snapshot?.groups.first, group.windows.count > 2 {
-                let extraWindows = Array(group.windows.dropFirst(2).prefix(2))
-                HStack(spacing: tileSpacing) {
-                    Text("专项")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary.opacity(0.8))
-                        .padding(.trailing, 4)
-                        .frame(width: serviceColWidth, alignment: .trailing)
-
-                    tilePairRow(
-                        groupTitle: group.title,
-                        windows: extraWindows,
-                        healthyColor: primaryColor,
-                        secondaryColor: secondaryColor,
-                        showMiniLabel: true
-                    )
+            if isStale, let error = state.status.error, uiState.expandedErrorProviderID == id {
+                HStack(spacing: CardMetrics.columnGap) {
+                    Color.clear.frame(width: CardMetrics.nameColumn, height: 1)
+                    errorTile(id, error: error, isRetrying: state.isRefreshing, height: 34)
                 }
             }
-
-            // Expandable inline error strip when cached snapshot is visible but latest refresh failed.
-            if state.snapshot != nil,
-               let err = state.status.error,
-               uiState.expandedErrorProviderID == providerID
-            {
-                HStack(spacing: tileSpacing) {
-                    Spacer()
-                        .frame(width: serviceColWidth)
-                    InlineErrorTile(
-                        providerName: providerID.displayName,
-                        error: err,
-                        loginCommand: err.suggestsLoginCommand ? providerID.loginHint : nil,
-                        isRetrying: state.isRefreshing,
-                        copiedLoginFeedback: uiState.copiedLoginProviderID == providerID,
-                        height: 32,
-                        isCondensed: true,
-                        colorScheme: colorScheme,
-                        onRetry: { onRefreshProvider(providerID) },
-                        onCopyLoginCommand: { cmd in onCopyLoginCommand(providerID, cmd) }
-                    )
-                }
+        } else if let error = state.status.error {
+            HStack(spacing: CardMetrics.columnGap) {
+                nameCell(id, state: state)
+                errorTile(id, error: error, isRetrying: state.isRefreshing, height: CardMetrics.tileHeight)
             }
+        } else {
+            HStack(spacing: CardMetrics.columnGap) {
+                nameCell(id, state: state)
+                PlaceholderTile(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
+                PlaceholderTile(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
+            }
+            .help(state.isRefreshing ? "读取中…" : "暂无数据")
         }
     }
 
-    @ViewBuilder
-    private func multiGroupProviderSection(
-        providerID: ProviderID,
-        snapshot: ProviderSnapshot,
-        state: ProviderRuntimeState,
-        showTopDivider: Bool
-    ) -> some View {
-        let primaryColor = Color(hex: providerID.accentHex)
-        let badgeSubtitle = snapshot.badges.map(\.text).joined(separator: " · ")
-        let badgeHelp = snapshot.badges.compactMap { $0.helpText ?? $0.text }.joined(separator: " · ")
-        let iconSize: CGFloat = 22
+    private func providerHelp(_ id: ProviderID, state: ProviderRuntimeState) -> String {
+        var parts = [id.displayName]
+        if id == .antigravity { parts.append("Gemini") }
+        if let badges = state.snapshot?.badges, !badges.isEmpty {
+            parts.append(contentsOf: badges.map { $0.helpText ?? $0.text })
+        }
+        return parts.joined(separator: " · ")
+    }
 
-        VStack(alignment: .leading, spacing: 7) {
-            if showTopDivider {
-                Rectangle()
-                    .fill(hairlineColor)
-                    .frame(height: 1)
-                    .padding(.vertical, 1)
-            }
+    private func nameCell(_ id: ProviderID, state: ProviderRuntimeState) -> some View {
+        HStack(spacing: 7) {
+            ProviderMark(provider: id, size: 16)
 
-            // Parent provider header row clearly owning ALL child model rows underneath.
-            HStack(spacing: 7) {
-                ProviderIconBadge(
-                    color: primaryColor,
-                    icon: providerID.symbolName,
-                    size: iconSize,
-                    colorScheme: colorScheme
-                )
-
-                Text(providerID.displayName)
+            HStack(spacing: 3) {
+                Text(id.menuBarPrefix)
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .layoutPriority(1)
 
-                if !badgeSubtitle.isEmpty {
-                    Text(badgeSubtitle)
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .help(badgeHelp.isEmpty ? badgeSubtitle : badgeHelp)
-                }
-
-                if let err = state.status.error {
-                    cachedErrorToggleButton(providerID: providerID, error: err)
-                }
-
-                Rectangle()
-                    .fill(hairlineColor)
-                    .frame(height: 0.75)
-            }
-
-            // Child model rows with crisp left tree connector anchored under parent icon.
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(snapshot.groups.enumerated()), id: \.element.id) { gIdx, group in
-                    let isLast = (gIdx == snapshot.groups.count - 1)
-                    let childAccent = childGroupColors(for: providerID, index: gIdx)
-
-                    HStack(alignment: .center, spacing: tileSpacing) {
-                        HStack(spacing: 5) {
-                            TreeBranchIndicator(
-                                stemX: iconSize / 2,
-                                isLast: isLast,
-                                lineColor: Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.15)
-                            )
-                            .frame(width: iconSize, height: tileHeight)
-
-                            Circle()
-                                .fill(childAccent.primary)
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
-
-                            Text(group.shortTitle)
-                                .font(.system(size: 12.5, weight: .medium, design: .rounded))
-                                .foregroundStyle(.primary.opacity(0.92))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        .frame(width: serviceColWidth, alignment: .leading)
-
-                        tilePairRow(
-                            groupTitle: group.title,
-                            windows: Array(group.windows.prefix(2)),
-                            healthyColor: childAccent.primary,
-                            secondaryColor: childAccent.secondary,
-                            showMiniLabel: false
-                        )
-                    }
+                if state.snapshot != nil, let error = state.status.error {
+                    cachedErrorToggleButton(providerID: id, error: error)
                 }
             }
-
-            if let err = state.status.error, uiState.expandedErrorProviderID == providerID {
-                HStack(spacing: tileSpacing) {
-                    Spacer()
-                        .frame(width: serviceColWidth)
-                    InlineErrorTile(
-                        providerName: providerID.displayName,
-                        error: err,
-                        loginCommand: err.suggestsLoginCommand ? providerID.loginHint : nil,
-                        isRetrying: state.isRefreshing,
-                        copiedLoginFeedback: uiState.copiedLoginProviderID == providerID,
-                        height: 32,
-                        isCondensed: true,
-                        colorScheme: colorScheme,
-                        onRetry: { onRefreshProvider(providerID) },
-                        onCopyLoginCommand: { cmd in onCopyLoginCommand(providerID, cmd) }
-                    )
-                }
-            }
+            Spacer(minLength: 0)
         }
+        .frame(width: CardMetrics.nameColumn, alignment: .leading)
+        .contentShape(Rectangle())
+        .help(providerHelp(id, state: state))
+    }
+
+    private func subgroupNameCell(_ group: QuotaGroup) -> some View {
+        Text(group.shortTitle)
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.leading, 23)
+            .frame(width: CardMetrics.nameColumn, alignment: .leading)
+            .help(group.title)
     }
 
     @ViewBuilder
-    private func tilePairRow(
-        groupTitle: String,
-        windows: [QuotaWindow],
-        healthyColor: Color,
-        secondaryColor: Color,
-        showMiniLabel: Bool
-    ) -> some View {
-        HStack(spacing: tileSpacing) {
-            ForEach(windows) { win in
-                LiquidQuotaTile(
-                    groupTitle: groupTitle,
-                    window: win,
-                    healthyPrimary: healthyColor,
-                    healthySecondary: secondaryColor,
+    private func tilePair(group: QuotaGroup, windows: [QuotaWindow], isStale: Bool, showsLabel: Bool) -> some View {
+        HStack(spacing: CardMetrics.columnGap) {
+            ForEach(windows) { window in
+                QuotaTile(
+                    groupTitle: group.title,
+                    window: window,
+                    style: group.cellStyle(for: window, isStale: isStale),
                     now: store.now,
-                    height: tileHeight,
-                    showMiniLabel: showMiniLabel,
+                    showsLabel: showsLabel,
                     colorScheme: colorScheme,
                     reduceMotion: reduceMotion
                 )
             }
             if windows.count == 1 {
-                Color.clear
-                    .frame(maxWidth: .infinity, minHeight: tileHeight, maxHeight: tileHeight)
+                Color.clear.frame(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
             }
         }
+    }
+
+    private func errorTile(_ id: ProviderID, error: ProviderError, isRetrying: Bool, height: CGFloat) -> some View {
+        InlineErrorTile(
+            providerName: id.displayName,
+            error: error,
+            loginCommand: error.suggestsLoginCommand ? id.loginHint : nil,
+            isRetrying: isRetrying,
+            copiedLoginFeedback: uiState.copiedLoginProviderID == id,
+            width: CardMetrics.wideTileWidth,
+            height: height,
+            colorScheme: colorScheme,
+            onRetry: { onRefreshProvider(id) },
+            onCopyLoginCommand: { cmd in onCopyLoginCommand(id, cmd) }
+        )
     }
 
     private func errorTooltip(for error: ProviderError, actionHint: String? = nil) -> String {
@@ -588,119 +512,122 @@ struct WidgetView: View {
                 uiState.expandedErrorProviderID = isExpanded ? nil : providerID
             }
         } label: {
-            // F-04: 14pt wide (was 20) so "Claude Code" keeps >= 67.95pt (0.85 scale) instead of truncating.
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10))
+                .font(.system(size: 9.5))
                 .foregroundStyle(warningTint)
-                .frame(minWidth: 14, minHeight: 20)
+                .frame(width: 12, height: 20)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(errorTooltip(for: error, actionHint: "点击\(isExpanded ? "收起" : "查看")异常详情与重试操作"))
-        .accessibilityLabel("\(providerID.displayName) 上次刷新失败，点击\(isExpanded ? "收起" : "展开")详情")
+        .help(errorTooltip(for: error, actionHint: "显示的是旧数据。点击\(isExpanded ? "收起" : "查看")重试操作"))
+        .accessibilityLabel("\(providerID.displayName) 刷新失败，显示的是旧数据，点击\(isExpanded ? "收起" : "展开")详情")
     }
 
-    private func childGroupColors(for providerID: ProviderID, index: Int) -> (primary: Color, secondary: Color) {
-        return (Color(hex: providerID.accentHex), Color(hex: providerID.secondaryAccentHex))
-    }
+    // MARK: - Mini Card
 
-    // MARK: - Minimal Footer Bar
-
-    private var footerBar: some View {
-        let enabled = store.enabledProviderOrder
-        let hasEnabled = !enabled.isEmpty
-        let failed = store.failedProviderIDs
-        let expandableFailed = failed.filter { store.state(for: $0).snapshot != nil }
-
-        let dotColor: Color = {
-            if !hasEnabled { return Color.secondary.opacity(0.6) }
-            if store.isAnyRefreshing { return Color(hex: 0x38BDF8) }
-            if !failed.isEmpty { return warningTint }
-            return Color(hex: 0x22C55E)
-        }()
-
-        // BL-016: same relative-time wording as the menu header ("3分钟前", "Codex 异常 · 3分钟前").
-        let statusLine = store.headerStatusText
-
-        let footerErrorHelp: String = failed.compactMap { id -> String? in
-            guard let err = store.state(for: id).status.error else { return nil }
-            let detail = err.diagnosticDetail.map { "（\($0)）" } ?? ""
-            return "\(err.messageWithProviderName)\(detail)"
-        }.joined(separator: "\n")
-
-        let isAnyErrorExpanded = uiState.expandedErrorProviderID.map { expandableFailed.contains($0) } ?? false
-
-        return HStack(spacing: 6) {
-            if !store.isAnyRefreshing, !expandableFailed.isEmpty {
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                        if let current = uiState.expandedErrorProviderID,
-                           let idx = expandableFailed.firstIndex(of: current)
-                        {
-                            let nextIdx = idx + 1
-                            uiState.expandedErrorProviderID = nextIdx < expandableFailed.count ? expandableFailed[nextIdx] : nil
-                        } else {
-                            uiState.expandedErrorProviderID = expandableFailed.first
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-
-                        Text(statusLine)
-                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(warningTint)
-                            .monospacedDigit()
-                            .lineLimit(1)
-
-                        Image(systemName: isAnyErrorExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(warningTint.opacity(0.85))
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("\(footerErrorHelp)\n点击\(isAnyErrorExpanded ? (expandableFailed.count > 1 ? "切换或收起" : "收起") : "展开")异常详情与重试按钮")
-                .accessibilityLabel("\(statusLine)，点击\(isAnyErrorExpanded ? (expandableFailed.count > 1 ? "切换或收起" : "收起") : "展开")异常详情")
+    private var miniCard: some View {
+        VStack(alignment: .leading, spacing: CardMetrics.miniRowGap) {
+            let active = store.enabledProviderOrder
+            if active.isEmpty {
+                miniEmptyRow
             } else {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-
-                Text(statusLine)
-                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(!failed.isEmpty && !store.isAnyRefreshing ? warningTint : .secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .help(footerErrorHelp)
+                ForEach(active, id: \.self) { id in
+                    miniRow(id)
+                }
             }
-
-            Spacer(minLength: 4)
-
-            Menu {
-                contextMenuItems
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("更多选项与偏好设置")
-            .accessibilityLabel("更多选项与偏好设置")
         }
+        .padding(.horizontal, CardMetrics.miniHPad)
+        .padding(.vertical, CardMetrics.miniVPad)
+        .fixedSize()
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            onContentSizeChanged(size)
+        }
+        .help(store.headerStatusText)
     }
 
-    // MARK: - Context Menu (Shared by Right-Click & Footer "···" Menu)
+    private var miniEmptyRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            enableAllButton
+        }
+        .frame(height: CardMetrics.miniRowHeight + 6)
+        .help("未选择监控服务，已停止全部后台请求")
+    }
+
+    private func miniRow(_ id: ProviderID) -> some View {
+        let state = store.state(for: id)
+        let isStale = state.snapshot != nil && state.status.error != nil
+        let group = state.snapshot?.groups.first(where: { !$0.windows.isEmpty })
+        return HStack(spacing: CardMetrics.miniGap) {
+            ProviderMark(provider: id, size: CardMetrics.miniMark)
+                .help(providerHelp(id, state: state))
+
+            if let group {
+                let windows = Array(group.windows.prefix(2))
+                ForEach(windows) { window in
+                    MiniQuotaCell(
+                        groupTitle: group.title,
+                        window: window,
+                        style: group.cellStyle(for: window, isStale: isStale),
+                        now: store.now,
+                        colorScheme: colorScheme
+                    )
+                }
+                if windows.count == 1 {
+                    Color.clear.frame(width: CardMetrics.miniCell, height: 1)
+                }
+            } else if let error = state.status.error {
+                miniErrorCell(id, error: error, isRetrying: state.isRefreshing)
+            } else {
+                ForEach(0..<2, id: \.self) { _ in
+                    Text("–")
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.primary.opacity(0.25))
+                        .frame(width: CardMetrics.miniCell, alignment: .leading)
+                }
+                .help(state.isRefreshing ? "读取中…" : "暂无数据")
+            }
+        }
+        .frame(height: CardMetrics.miniRowHeight)
+    }
+
+    /// 极简卡片里的异常：未登录点一下复制登录命令，其余点一下重试；完整原因在悬停说明里。
+    private func miniErrorCell(_ id: ProviderID, error: ProviderError, isRetrying: Bool) -> some View {
+        let loginCommand = error.suggestsLoginCommand ? id.loginHint : nil
+        let copied = uiState.copiedLoginProviderID == id
+        let symbol: String = {
+            if copied { return "checkmark.circle.fill" }
+            if loginCommand != nil { return "person.crop.circle.badge.exclamationmark" }
+            return "exclamationmark.triangle.fill"
+        }()
+        return Button {
+            if let loginCommand {
+                onCopyLoginCommand(id, loginCommand)
+            } else if !isRetrying {
+                onRefreshProvider(id)
+            }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(copied ? Color.green : warningTint)
+                .frame(width: CardMetrics.miniCell * 2 + CardMetrics.miniGap, alignment: .leading)
+                .opacity(isRetrying ? 0.5 : 1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(errorTooltip(
+            for: error,
+            actionHint: loginCommand.map { "点击复制登录命令：\($0)" } ?? "点击重试"
+        ))
+        .accessibilityLabel(loginCommand != nil ? "\(id.displayName) 未登录，点击复制登录命令" : "\(id.displayName) 读取失败，点击重试")
+    }
+
+    // MARK: - Context Menu (Shared by Right-Click & "···")
 
     private var contextMenuItems: some View {
         menuEntryViews(AppMenuModel.entries(store: store, isWidgetVisible: prefs.isWidgetVisible))
@@ -734,142 +661,233 @@ struct WidgetView: View {
     }
 }
 
-// MARK: - C1 Signature Subcomponents
+// MARK: - Tooltip & Accessibility Text
 
-/// Subtle frosted liquid-fill quota cell with a crisp 2.5pt bottom accent progress line
-/// and minimalist English countdown (`4h 34m`, `3d 6h`, `Full`).
-private struct LiquidQuotaTile: View {
-    let groupTitle: String
-    let window: QuotaWindow
-    let healthyPrimary: Color
-    let healthySecondary: Color
-    let now: Date
-    let height: CGFloat
-    let showMiniLabel: Bool
-    let colorScheme: ColorScheme
-    let reduceMotion: Bool
-
-    private let cornerRadius: CGFloat = 10
-
-    private var palette: (fill: Color, bar: [Color], border: Color, numeral: Color) {
-        let frac = window.clampedFraction
-        if frac < 0.20 {
-            let red = Color(hex: 0xEF4444)
-            let numeral = colorScheme == .light ? Color(hex: 0xB91C1C) : Color(hex: 0xFCA5A5)
-            return (red, [red, Color(hex: 0xF87171)], red, numeral)
+enum QuotaTileText {
+    static func help(groupTitle: String, window: QuotaWindow, style: QuotaCellStyle, now: Date) -> String {
+        let countdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
+        var text = "\(groupTitle) · \(window.label)：剩余 \(window.remainingPercent)%（\(countdown)）"
+        switch style {
+        case .capped:
+            text += "\n每周额度已不足 \(QuotaTier.criticalBelowPercent)%，实际可用量受每周额度限制"
+        case .stale:
+            text += "\n最近一次刷新失败，这是之前的数据"
+        case .tier:
+            break
         }
-        if frac < 0.45 {
-            let amber = Color(hex: 0xF59E0B)
-            let numeral = colorScheme == .light ? Color(hex: 0x92400E) : Color.primary
-            return (amber, [amber, Color(hex: 0xFBBF24)], amber, numeral)
-        }
-        return (healthyPrimary, [healthyPrimary, healthySecondary], healthyPrimary, Color.primary)
+        return text
     }
 
-    var body: some View {
-        let p = palette
-        let frac = window.clampedFraction
-        let shortCountdown = QuotaFormatter.formatShortCountdown(for: window.resetState, now: now)
-        let fullCountdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
-
-        ZStack {
-            // 1. Zero-GeometryReader GPU-accelerated frosted track + subtle 20% tint fill + 2.5pt bottom bar.
-            // Guard `frac > 0` so `scaleEffect` never passes 0.0 (avoids singular CGAffineTransform matrix).
-            Rectangle()
-                .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.045))
-
-            if frac > 0 {
-                let visualScale = max(frac, 0.03)
-                LinearGradient(
-                    colors: [
-                        p.fill.opacity(colorScheme == .dark ? 0.24 : 0.16),
-                        p.fill.opacity(colorScheme == .dark ? 0.14 : 0.09)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .scaleEffect(x: visualScale, y: 1.0, anchor: .leading)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: visualScale)
-
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    LinearGradient(
-                        colors: p.bar,
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(height: 2.5)
-                    .scaleEffect(x: visualScale, y: 1.0, anchor: .leading)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: visualScale)
-                }
+    static func accessibilityValue(window: QuotaWindow, style: QuotaCellStyle, now: Date) -> String {
+        let countdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
+        let status: String
+        switch style {
+        case .capped: status = "，受每周额度限制"
+        case .stale: status = "，旧数据"
+        case let .tier(tier):
+            switch tier {
+            case .normal: status = ""
+            case .notice: status = "，留意"
+            case .low: status = "，偏低"
+            case .critical: status = "，告急"
+            case .exhausted: status = "，已用完"
             }
-
-            // 2. Crisp large tabular numeral (priority 2, never truncated) + optional mini label + minimalist countdown (RUX-01).
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                if showMiniLabel {
-                    // C-05: lowest priority, so a long custom model name is cut ("…", full name in the tooltip)
-                    // before the countdown ever is.
-                    Text(window.shortLabel)
-                        .font(.system(size: 8, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .minimumScaleFactor(0.75)
-                        .padding(.trailing, 2)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 1) {
-                    Text("\(window.remainingPercent)")
-                        .font(.system(size: showMiniLabel ? 13 : 17, weight: .bold, design: .rounded))
-                        .foregroundStyle(p.numeral)
-                        .monospacedDigit()
-                    Text("%")
-                        .font(.system(size: showMiniLabel ? 9.5 : 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(p.numeral.opacity(0.85))
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(2)
-
-                Spacer(minLength: showMiniLabel ? 2 : 3)
-
-                Text(shortCountdown)
-                    .font(.system(size: showMiniLabel ? 9.5 : 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    // I-01: 0.65 in mini tiles so "100% + 23h 59m" (possible since the 0.999 Full threshold) never truncates.
-                    .minimumScaleFactor(showMiniLabel ? 0.65 : 0.80)
-                    .layoutPriority(1)
-            }
-            .padding(.horizontal, showMiniLabel ? 7 : 9)
-            .padding(.bottom, 1.5)
         }
-        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(
-                    p.border.opacity(colorScheme == .dark ? 0.28 : 0.22),
-                    lineWidth: 0.75
-                )
-        )
-        .help("\(groupTitle) · \(window.label)：剩余 \(window.remainingPercent)%（\(fullCountdown)）")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(groupTitle) \(window.label)")
-        .accessibilityValue("剩余 \(window.remainingPercent)%，\(fullCountdown)")
+        return "剩余 \(window.remainingPercent)%\(status)，\(countdown)"
     }
 }
 
-/// Compact single-row error / unauthenticated strip matching `LiquidQuotaTile` height so errors never bloat the card.
+// MARK: - Standard Quota Tile
+
+/// 一个额度格子：大号百分比 + 右侧倒计时 + 底部细进度线。用完时改为沙漏 + 多久恢复。
+private struct QuotaTile: View {
+    /// 「Sonnet」「Opus」原样显示；更长的未知模型名截成 4 个字符 + …，保证两位数百分比 + `9h 59m` 与「用完 ⌛ 9h 59m」
+    /// 都在缩放下限内放得下（RR-UX-01，完整名在悬停说明里）。
+    static func cappedLabel(_ label: String) -> String {
+        label.count <= 6 ? label : String(label.prefix(4)) + "…"
+    }
+
+    let groupTitle: String
+    let window: QuotaWindow
+    let style: QuotaCellStyle
+    let now: Date
+    let showsLabel: Bool
+    let colorScheme: ColorScheme
+    let reduceMotion: Bool
+
+    var body: some View {
+        let colors = TileColors.resolve(style, colorScheme)
+        let isExhausted = style == .tier(.exhausted)
+        let frac = window.clampedFraction
+        let barFill = frac > 0 ? max(CardMetrics.barWidth * frac, 3) : 0
+        let countdown: String? = {
+            switch window.resetState {
+            case .untouched, .unknown: return nil
+            case .scheduled:
+                return showsLabel
+                    ? QuotaFormatter.formatLabeledCountdown(for: window.resetState, now: now)
+                    : QuotaFormatter.formatShortCountdown(for: window.resetState, now: now)
+            }
+        }()
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                if showsLabel {
+                    // Extra windows (Claude「Sonnet」「Opus」) carry their short name; it gets room before the
+                    // countdown (which scales down instead), capped so an unknown long model name cannot crowd out the number.
+                    Text(Self.cappedLabel(window.shortLabel))
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.trailing, 3)
+                }
+
+                if isExhausted {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Image(systemName: "hourglass")
+                            .font(.system(size: showsLabel ? 10.5 : 12, weight: .bold))
+                        Text(countdown ?? "0%")
+                            .font(.system(size: showsLabel ? 13 : 15, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(colors.number)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(2)
+                    Spacer(minLength: 0)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 1) {
+                        Text("\(window.remainingPercent)")
+                            .font(.system(size: showsLabel ? 15 : 19, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        Text("%")
+                            .font(.system(size: showsLabel ? 9.5 : 11, weight: .semibold, design: .rounded))
+                            .opacity(0.6)
+                    }
+                    .foregroundStyle(colors.number)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+
+                    Spacer(minLength: 4)
+
+                    if let countdown {
+                        Text(countdown)
+                            .font(.system(size: showsLabel ? 10.5 : 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(colors.countdown)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .layoutPriority(1)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+
+            ZStack(alignment: .leading) {
+                Capsule().fill(colors.track)
+                if barFill > 0 {
+                    Capsule()
+                        .fill(colors.bar)
+                        .frame(width: barFill)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.4), value: barFill)
+                }
+            }
+            .frame(width: CardMetrics.barWidth, height: 3)
+        }
+        .padding(.horizontal, CardMetrics.tileInset)
+        .padding(.top, 5)
+        .padding(.bottom, 7)
+        .frame(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
+        .background(
+            RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
+                .fill(colors.fill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
+                .strokeBorder(colors.border, style: StrokeStyle(lineWidth: 0.75, dash: colors.dashed ? [3, 2.5] : []))
+        )
+        .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(groupTitle) \(window.label)")
+        .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now))
+    }
+}
+
+// MARK: - Mini Quota Cell
+
+/// 极简卡片的一格：数字 + 2pt 细线。偏低/告急时数字垫一块黄/红底；用完时显示沙漏 + 多久恢复。
+private struct MiniQuotaCell: View {
+    let groupTitle: String
+    let window: QuotaWindow
+    let style: QuotaCellStyle
+    let now: Date
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        let colors = TileColors.resolve(style, colorScheme)
+        let tier = style.tier
+        let hasChip = tier == .low || tier == .critical
+
+        Group {
+            if tier == .exhausted {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Image(systemName: "hourglass")
+                        .font(.system(size: 10, weight: .bold))
+                    Text(QuotaFormatter.formatCompactCountdown(for: window.resetState, now: now) ?? "0")
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(colors.number)
+                .lineLimit(1)
+                .fixedSize()
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(window.remainingPercent)")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(colors.number)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, hasChip ? 4 : 0)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(hasChip ? colors.fill : Color.clear)
+                        )
+                        .padding(.leading, hasChip ? -4 : 0)
+
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(colors.track)
+                        let fill = window.clampedFraction > 0 ? max(CardMetrics.miniBar * window.clampedFraction, 2) : 0
+                        if fill > 0 {
+                            Capsule().fill(colors.bar).frame(width: fill)
+                        }
+                    }
+                    .frame(width: CardMetrics.miniBar, height: 2)
+                    .opacity(style == .stale ? 0.6 : 1)
+                }
+            }
+        }
+        .frame(width: CardMetrics.miniCell, alignment: .leading)
+        .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(groupTitle) \(window.label)")
+        .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now))
+    }
+}
+
+// MARK: - Inline Error Tile
+
+/// 没有数据时占满两列的异常条：图标 + 两三个字的原因 + 图标按钮（复制登录命令 / 重试），完整原因在悬停说明里。
 private struct InlineErrorTile: View {
     let providerName: String
     let error: ProviderError
     let loginCommand: String?
     let isRetrying: Bool
     let copiedLoginFeedback: Bool
+    let width: CGFloat
     let height: CGFloat
-    let isCondensed: Bool
     let colorScheme: ColorScheme
     let onRetry: () -> Void
     let onCopyLoginCommand: (String) -> Void
@@ -881,73 +899,73 @@ private struct InlineErrorTile: View {
     private var shortStatusTitle: String {
         switch error.kind {
         case .authRequired: return "未登录"
-        case .cliNotFound: return "未安装 CLI"
+        case .cliNotFound: return "未安装"
         case .timeout: return "查询超时"
         case .networkFailure: return "网络异常"
         case .outputLimitExceeded: return "响应超限"
         case .invalidResponse: return "解析异常"
         case .processFailed, .cancelled: return "读取失败"
-        case .paused: return "已暂停查询"
+        case .paused: return "已暂停"
+        }
+    }
+
+    private var statusSymbol: String {
+        switch error.kind {
+        case .authRequired: return "person.crop.circle.badge.exclamationmark"
+        case .cliNotFound: return "shippingbox"
+        case .networkFailure, .timeout: return "wifi.exclamationmark"
+        case .paused: return "pause.circle"
+        default: return "exclamationmark.triangle.fill"
         }
     }
 
     var body: some View {
-        let radius: CGFloat = isCondensed ? 8 : 10
-        HStack(spacing: 4) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: isCondensed ? 9.5 : 10.5))
+        HStack(spacing: 6) {
+            Image(systemName: statusSymbol)
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(warningColor)
                 .accessibilityHidden(true)
 
             Text(shortStatusTitle)
-                .font(.system(size: isCondensed ? 10.5 : 11.5, weight: .semibold, design: .rounded))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(warningColor)
                 .lineLimit(1)
+                .fixedSize()
                 .accessibilityLabel("\(shortStatusTitle)：\(error.messageWithProviderName)")
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
             if let loginCommand {
-                Button {
+                iconButton(
+                    symbol: copiedLoginFeedback ? "checkmark" : "doc.on.doc",
+                    tint: copiedLoginFeedback ? .green : .primary,
+                    help: copiedLoginFeedback ? "已复制" : "复制登录命令：\(loginCommand)",
+                    accessibility: "复制 \(providerName) 登录命令"
+                ) {
                     onCopyLoginCommand(loginCommand)
-                } label: {
-                    Text(copiedLoginFeedback ? "已复制" : "复制命令")
-                        .font(.system(size: isCondensed ? 9.5 : 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.primary.opacity(0.92))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .frame(minHeight: 24)
-                        .background(
-                            Capsule()
-                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("复制 \(providerName) 登录命令")
             }
 
-            Button(action: onRetry) {
-                Text(isRetrying ? "…" : "重试")
-                    .font(.system(size: isCondensed ? 9.5 : 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
-                    .frame(minHeight: 24)
-                    .contentShape(Rectangle())
+            iconButton(
+                symbol: "arrow.clockwise",
+                tint: Color.accentColor,
+                help: isRetrying ? "正在重试…" : "重试",
+                accessibility: "重试刷新 \(providerName)"
+            ) {
+                onRetry()
             }
-            .buttonStyle(.plain)
             .disabled(isRetrying)
-            .accessibilityLabel("重试刷新 \(providerName)")
+            .opacity(isRetrying ? 0.4 : 1)
         }
-        .padding(.horizontal, 9)
-        .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+        .padding(.leading, CardMetrics.tileInset)
+        .padding(.trailing, 4)
+        .frame(width: width, height: height)
         .background(
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
+            RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
                 .fill(Color.orange.opacity(colorScheme == .dark ? 0.13 : 0.10))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
+            RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
                 .strokeBorder(warningColor.opacity(colorScheme == .dark ? 0.34 : 0.28), lineWidth: 0.75)
         )
         .help({
@@ -957,93 +975,18 @@ private struct InlineErrorTile: View {
             return error.userMessage
         }())
     }
-}
 
-/// Single-pass SwiftUI Shape (zero GeometryReader overhead) linking multi-group child rows to parent icon.
-private struct TreeBranchShape: Shape {
-    let stemX: CGFloat
-    let isLast: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let midY = rect.height * 0.5
-        let endX = rect.width
-        let curveR: CGFloat = 5
-        var path = Path()
-        path.move(to: CGPoint(x: stemX, y: -7))
-        if isLast {
-            path.addLine(to: CGPoint(x: stemX, y: max(0, midY - curveR)))
-            path.addQuadCurve(
-                to: CGPoint(x: min(endX, stemX + curveR), y: midY),
-                control: CGPoint(x: stemX, y: midY)
-            )
-            path.addLine(to: CGPoint(x: endX, y: midY))
-        } else {
-            path.addLine(to: CGPoint(x: stemX, y: rect.height + 7))
-            path.move(to: CGPoint(x: stemX, y: midY))
-            path.addLine(to: CGPoint(x: endX, y: midY))
-        }
-        return path
-    }
-}
-
-private struct TreeBranchIndicator: View {
-    let stemX: CGFloat
-    let isLast: Bool
-    let lineColor: Color
-
-    var body: some View {
-        TreeBranchShape(stemX: stemX, isLast: isLast)
-            .stroke(lineColor, style: StrokeStyle(lineWidth: 1.0, lineCap: .round, lineJoin: .round))
-            .accessibilityHidden(true)
-    }
-}
-
-private struct ProviderIconBadge: View {
-    let color: Color
-    let icon: String
-    let size: CGFloat
-    let colorScheme: ColorScheme
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                .fill(color.opacity(colorScheme == .dark ? 0.22 : 0.16))
-                .frame(width: size, height: size)
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                        .strokeBorder(color.opacity(colorScheme == .dark ? 0.32 : 0.22), lineWidth: 0.6)
-                )
-            Image(systemName: icon)
-                .font(.system(size: size * 0.48, weight: .semibold))
-                .foregroundStyle(color)
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-private struct HeaderIconButton: View {
-    let systemName: String
-    let isActive: Bool
-    let reduceMotion: Bool
-    let accessibilityLabel: String
-    let helpText: String
-    let action: () -> Void
-
-    var body: some View {
+    private func iconButton(symbol: String, tint: Color, help: String, accessibility: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                .frame(width: 22, height: 22)
-                .background(
-                    Circle()
-                        .fill(isActive ? Color.accentColor.opacity(0.18) : Color.clear)
-                )
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(tint.opacity(0.9))
+                .frame(width: 26, height: 26)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel)
-        .help(helpText)
+        .help(help)
+        .accessibilityLabel(accessibility)
     }
 }
 
@@ -1100,9 +1043,9 @@ private struct RefreshArrowIcon: View {
         RefreshArrowShape()
             .stroke(
                 Color.secondary,
-                style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round)
+                style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round)
             )
-            .frame(width: 12, height: 12)
+            .frame(width: 11.5, height: 11.5)
     }
 }
 
@@ -1136,7 +1079,7 @@ private struct RefreshHeaderButton: View {
                     RefreshArrowIcon()
                 }
             }
-            .frame(width: 22, height: 22)
+            .frame(width: 18, height: 18)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1148,19 +1091,21 @@ private struct RefreshHeaderButton: View {
     }
 }
 
-private struct PlaceholderTilePair: View {
+private struct PlaceholderTile: View {
+    let width: CGFloat
     let height: CGFloat
-    let spacing: CGFloat
 
     var body: some View {
-        HStack(spacing: spacing) {
-            ForEach(0..<2, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.06))
-                    .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+        RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
+            .fill(Color.primary.opacity(0.05))
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(width: 40, height: 13)
+                    .padding(.leading, CardMetrics.tileInset)
             }
-        }
-        .accessibilityHidden(true)
+            .frame(width: width, height: height)
+            .accessibilityHidden(true)
     }
 }
 

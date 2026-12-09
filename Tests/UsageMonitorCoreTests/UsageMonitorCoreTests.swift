@@ -2747,18 +2747,24 @@ struct SharedMenuModelTests {
         let entries = AppMenuModel.entries(store: store, isWidgetVisible: true)
         #expect(entries.map { $0.title ?? "—" } == [
             "立即刷新", "—", "隐藏桌面小组件", prefs.showPercentInMenuBar ? "隐藏菜单栏额度" : "显示菜单栏额度",
-            "—", "监控服务", "窗口层级", "自动刷新频率", "—", "退出",
+            "—", "监控服务", "卡片样式", "窗口层级", "自动刷新频率", "—", "退出",
         ])
         #expect(entries[0] == .item(title: "立即刷新", action: .refreshAll, isEnabled: true, isChecked: nil))
         #expect(AppMenuModel.entries(store: store, isWidgetVisible: false)[2].title == "显示桌面小组件")
 
         guard case let .submenu(_, services) = entries[5],
-              case let .submenu(_, pins) = entries[6],
-              case let .submenu(_, intervals) = entries[7]
+              case let .submenu(_, styles) = entries[6],
+              case let .submenu(_, pins) = entries[7],
+              case let .submenu(_, intervals) = entries[8]
         else {
-            Issue.record("expected three submenus")
+            Issue.record("expected four submenus")
             return
         }
+        // BL-019: 卡片样式 standard / mini, exactly one checked.
+        #expect(styles == [
+            .item(title: "标准", action: .selectCardStyle(.standard), isEnabled: true, isChecked: true),
+            .item(title: "极简", action: .selectCardStyle(.mini), isEnabled: true, isChecked: false),
+        ])
         #expect(services.count == store.providerOrder.count + 2)
         #expect(services.last == .item(title: "全部开启", action: .toggleAllProviders, isEnabled: true, isChecked: true))
         #expect(services.contains(.item(title: store.providerMenuTitle(.antigravity), action: .toggleProvider(.antigravity), isEnabled: true, isChecked: true)))
@@ -2887,5 +2893,361 @@ struct FullAuditFixTests {
         _ = chmod(codex.path, 0o755)
         _ = try await CodexProvider(timeoutSeconds: 5, testExecutablePath: codex.path).fetch()
         #expect(try String(contentsOf: codexCwd, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "/")
+    }
+}
+
+// MARK: - BL-019 Urgency-First Presentation
+
+@Suite("BL-019 Urgency-first presentation")
+struct UrgencyFirstPresentationTests {
+    private func window(_ id: String, _ fraction: Double, minutes: Int, reset: QuotaResetState = .unknown) -> QuotaWindow {
+        let isFive = minutes == 300
+        return QuotaWindow(
+            id: id,
+            label: isFive ? "5小时额度" : "每周额度",
+            shortLabel: isFive ? "5小时" : "每周",
+            remainingFraction: fraction,
+            resetState: reset,
+            windowMinutes: minutes
+        )
+    }
+
+    @Test("Five tiers by remaining percent only: ≥50 normal, <50 notice, <30 low, <10 critical, 0 exhausted")
+    func tierThresholds() {
+        let cases: [(Int, QuotaTier)] = [
+            (100, .normal), (50, .normal), (49, .notice), (30, .notice), (29, .low),
+            (10, .low), (9, .critical), (1, .critical), (0, .exhausted), (-5, .exhausted),
+        ]
+        for (pct, expected) in cases {
+            #expect(QuotaTier(remainingPercent: pct) == expected, "\(pct)%")
+        }
+        // Rounding follows the displayed percent: 0.4% shows as 0% and counts as used up.
+        #expect(window("w", 0.004, minutes: 300).tier == .exhausted)
+        #expect(window("w", 0.28, minutes: 10_080).tier == .low)
+        #expect(QuotaTier.allCases.sorted() == [.normal, .notice, .low, .critical, .exhausted])
+    }
+
+    @Test("5-hour cell is dimmed only when the weekly window is critical or used up and 5-hour itself is not")
+    func cappedByWeekly() {
+        func group(_ five: Double, _ weekly: Double) -> QuotaGroup {
+            QuotaGroup(id: "g", title: "G", windows: [window("5h", five, minutes: 300), window("7d", weekly, minutes: 10_080)])
+        }
+        let agy = group(1.0, 0.02)
+        #expect(agy.cellStyle(for: agy.windows[0], isStale: false) == .capped)
+        #expect(agy.cellStyle(for: agy.windows[1], isStale: false) == .tier(.critical))
+
+        let codex = group(0.92, 0.28)   // weekly only "low": 5-hour stays as is
+        #expect(codex.cellStyle(for: codex.windows[0], isStale: false) == .tier(.normal))
+        #expect(codex.cellStyle(for: codex.windows[1], isStale: false) == .tier(.low))
+
+        let bothLow = group(0.05, 0.0)  // 5-hour already critical keeps its red
+        #expect(bothLow.cellStyle(for: bothLow.windows[0], isStale: false) == .tier(.critical))
+        #expect(bothLow.cellStyle(for: bothLow.windows[1], isStale: false) == .tier(.exhausted))
+
+        // Stale data wins over everything; the weekly cell itself is never "capped".
+        #expect(agy.cellStyle(for: agy.windows[0], isStale: true) == .stale)
+        #expect(agy.cellStyle(for: agy.windows[1], isStale: true) == .stale)
+        #expect(QuotaCellStyle.stale.isDimmed && QuotaCellStyle.capped.isDimmed && !QuotaCellStyle.tier(.critical).isDimmed)
+
+        // Only the main weekly window caps the 5-hour one: an exhausted per-model weekly (Claude Opus) does not.
+        let claude = QuotaGroup(id: "c", title: "Claude", windows: [
+            window("5h", 0.61, minutes: 300), window("7d", 0.33, minutes: 10_080),
+            window("7d-sonnet", 0.45, minutes: 10_080), window("7d-opus", 0.0, minutes: 10_080),
+        ])
+        #expect(claude.cellStyle(for: claude.windows[0], isStale: false) == .tier(.normal))
+        #expect(claude.cellStyle(for: claude.windows[3], isStale: false) == .tier(.exhausted))
+        let claudeWeeklyOut = QuotaGroup(id: "c", title: "Claude", windows: [
+            window("5h", 0.61, minutes: 300), window("7d", 0.04, minutes: 10_080), window("7d-opus", 0.9, minutes: 10_080),
+        ])
+        #expect(claudeWeeklyOut.cellStyle(for: claudeWeeklyOut.windows[0], isStale: false) == .capped)
+        let fiveHourOnly = QuotaGroup(id: "f", title: "F", windows: [window("5h", 0.5, minutes: 300)])
+        #expect(fiveHourOnly.cellStyle(for: fiveHourOnly.windows[0], isStale: false) == .tier(.normal))
+    }
+
+    @Test("Compact countdown rounds up to one unit and never shows a sooner recovery")
+    func compactCountdown() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ seconds: TimeInterval) -> String? {
+            QuotaFormatter.formatCompactCountdown(for: .scheduled(now.addingTimeInterval(seconds)), now: now)
+        }
+        #expect(at(30) == "1m")
+        #expect(at(45 * 60) == "45m")
+        #expect(at(59 * 60 + 1) == "1h")
+        #expect(at(72 * 60) == "2h")
+        #expect(at(3_600) == "1h")
+        #expect(at(23 * 3_600 + 1) == "1d")
+        #expect(at(3 * 86_400 + 15 * 3_600) == "4d")
+        #expect(at(-10) == "Now")
+        #expect(QuotaFormatter.formatCompactCountdown(for: .untouched, now: now) == nil)
+        #expect(QuotaFormatter.formatCompactCountdown(for: .unknown, now: now) == nil)
+        #expect(QuotaFormatter.formatCompactCountdown(for: .scheduled(Date(timeIntervalSince1970: 1)), now: now) == nil)
+    }
+
+    @Test("Card style persists under its own key and ignores the legacy displayMode value")
+    @MainActor
+    func cardStylePersistence() {
+        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("compact", forKey: "usageMonitor.displayMode")
+
+        let p1 = AppPreferences(defaults: defaults)
+        #expect(p1.cardStyle == .standard)
+        p1.cardStyle = .mini
+        #expect(AppPreferences(defaults: defaults).cardStyle == .mini)
+        defaults.set("bogus", forKey: AppPreferences.Keys.cardStyle)
+        #expect(AppPreferences(defaults: defaults).cardStyle == .standard)
+    }
+
+    @Test("Menu bar strip: both windows per service, styles, recovery countdown, failures, loading and stale data")
+    @MainActor
+    func menuBarStrip() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-bl019-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = AppPreferences(defaults: defaults)
+
+        let reset = Date().addingTimeInterval(72 * 60)
+        let codex = ProviderSnapshot(providerID: .codex, groups: [QuotaGroup(id: "c", title: "Codex", windows: [
+            window("5h", 0.0, minutes: 300, reset: .scheduled(reset)), window("7d", 0.44, minutes: 10_080),
+        ])])
+        let agy = ProviderSnapshot(providerID: .antigravity, groups: [QuotaGroup(id: "a", title: "Gemini", windows: [
+            window("5h", 1.0, minutes: 300, reset: .untouched), window("7d", 0.02, minutes: 10_080),
+        ])])
+        let store = UsageStore(
+            providers: [
+                MockProvider(id: .codex, result: .success(codex)),
+                MockProvider(id: .claudeCode, result: .failure(ProviderError(provider: .claudeCode, kind: .authRequired, userMessage: "x"))),
+                MockProvider(id: .antigravity, result: .success(agy)),
+            ],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir),
+            autoStartTimers: false
+        )
+        defer { store.shutdown() }
+
+        #expect(store.menuBarStripItems.map(\.content) == [.loading, .loading, .loading])
+
+        store.refreshAll(force: true)
+        for _ in 0..<100 where store.isAnyRefreshing {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        let items = store.menuBarStripItems
+        #expect(items.map(\.provider) == [.codex, .claudeCode, .antigravity])
+        #expect(items[0].content == .quotas(fiveHour: .recovering("2h"), weekly: .percent(44, .tier(.notice))))
+        #expect(items[1].content == .failed)
+        #expect(items[2].content == .quotas(fiveHour: .percent(100, .capped), weekly: .percent(2, .tier(.critical))))
+
+        // Disabled services disappear from the strip entirely.
+        store.setProviderEnabled(.claudeCode, enabled: false, refreshIfEnabled: false)
+        #expect(store.menuBarStripItems.map(\.provider) == [.codex, .antigravity])
+    }
+}
+
+// MARK: - Full-audit fixes (BL-019 round)
+
+/// Returns its results in order, then repeats the last one (success → failure for the stale-data path).
+private final class SequenceProvider: UsageProvider, @unchecked Sendable {
+    let id: ProviderID
+    private let lock = NSLock()
+    private var results: [Result<ProviderSnapshot, ProviderError>]
+    init(id: ProviderID, _ results: [Result<ProviderSnapshot, ProviderError>]) {
+        self.id = id
+        self.results = results
+    }
+    func fetch() async throws -> ProviderSnapshot {
+        let next: Result<ProviderSnapshot, ProviderError> = lock.withLock {
+            results.count > 1 ? results.removeFirst() : results[0]
+        }
+        switch next {
+        case let .success(snap): return snap
+        case let .failure(err): throw err
+        }
+    }
+}
+
+@Suite("Full-audit fixes (BL-019)")
+struct BL019AuditFixTests {
+    @Test("SEC-B19-01: bare, single-quoted, hyphenated, prefixed and x-*-token secrets are masked; plain words are not")
+    func sanitizerSiblingSweep() {
+        let leaks: [(String, String)] = [
+            ("token=abcdef1234567890", "abcdef1234567890"),
+            (#"token="opaque123456""#, "opaque123456"),
+            ("token='opaque123456'", "opaque123456"),
+            ("secret: s3cr3tValue999", "s3cr3tValue999"),
+            ("secret='abcdefgh'", "abcdefgh"),
+            ("refresh-token=opaque123456", "opaque123456"),
+            (#"{"refresh-token": "opaque123456"}"#, "opaque123456"),
+            ("x-access-token: opaqueTok123", "opaqueTok123"),
+            ("X-Auth-Token: opaqueTok123", "opaqueTok123"),
+            ("client-secret=opaque123456", "opaque123456"),
+            ("OPENAI_API_KEY=customrelaykey12345", "customrelaykey12345"),
+            ("ANTHROPIC_AUTH_TOKEN=relay_tok_abcdef", "relay_tok_abcdef"),
+            ("my_access_token=abcdef123456", "abcdef123456"),
+            (#"{"OPENAI_API_KEY":"customrelaykey"}"#, "customrelaykey"),
+            (#"{\"ANTHROPIC_AUTH_TOKEN\":\"relaytok\"}"#, "relaytok"),
+            ("'my-refresh-token': 'abcdef'", "abcdef"),
+            ("https://x.test/cb?OPENAI_API_KEY=abcdef&ok=1", "abcdef"),
+        ]
+        for (input, secret) in leaks {
+            let out = Sanitizer.redactSensitiveInfo(input, maxLength: 280)
+            #expect(!out.contains(secret), "leaked: \(input) -> \(out)")
+            #expect(out.contains("[REDACTED]"), "not masked: \(input) -> \(out)")
+        }
+        #expect(Sanitizer.redactSensitiveInfo("https://x.test/cb?OPENAI_API_KEY=abcdef&ok=1", maxLength: 280).hasSuffix("&ok=1"))
+
+        // Diagnostics that only mention the words must stay readable.
+        for plain in ["token expired", "tokens: 5", "no secret found", "token: expired", "secret: none", "max_tokens=4096",
+                      "input_tokens: 1234567890123", "input_token: 123456789012", "refresh failed: token invalid",
+                      "Secret Service unavailable"] {
+            #expect(Sanitizer.redactSensitiveInfo(plain, maxLength: 280) == plain)
+        }
+
+        // The five adversarial classes keep working with the shared key list.
+        #expect(Sanitizer.redactSensitiveInfo("map[Authorization:[Bearer abcdefghijklmnop]]", maxLength: 280) == "map[Authorization:[Bearer [REDACTED]]]")
+        #expect(Sanitizer.redactSensitiveInfo(#"{"token":"a\/b&cdefgh","next":"keepme"}"#, maxLength: 280) == #"{"token":"[REDACTED]","next":"keepme"}"#)
+        #expect(Sanitizer.redactSensitiveInfo(#"{\"token\":\"ab\\\"cdefgh\",\"next\":\"keepme\"}"#, maxLength: 280) == #"{\"token\":\"[REDACTED]\",\"next\":\"keepme\"}"#)
+        #expect(!Sanitizer.redactSensitiveInfo(#"{\"token\":\"ab\\\"cdef"#, maxLength: 280).contains("cdef"))
+        #expect(Sanitizer.redactSensitiveInfo("{'token': 'abcdefgh', 'next': 'keepme'}", maxLength: 280) == "{'token': '[REDACTED]', 'next': 'keepme'}")
+        for empty in [#"{"token":"","next":"keepme"}"#, #"{\"token\":\"\",\"next\":\"keepme\"}"#, "{'token': '', 'next': 'keepme'}"] {
+            #expect(Sanitizer.redactSensitiveInfo(empty, maxLength: 280) == empty)
+        }
+
+        // 32KB adversarial inputs for the new prefix / lookbehind patterns stay linear.
+        for unit in ["a_b-", "\"a_b_", "token=", "&a_b_", "'x-y_"] {
+            let big = String(repeating: unit, count: 32_768 / unit.count)
+            let t0 = Date()
+            _ = Sanitizer.redactSensitiveInfo(big, maxLength: 280)
+            #expect(Date().timeIntervalSince(t0) < 2.0, "slow on \(unit)") // ~0.3s measured; generous for parallel runs
+        }
+    }
+
+    @Test("SEC-B19-02: Claude diagnostics are redacted before shortening, so a key cut at the limit never leaks")
+    func claudeRedactsBeforeTruncating() throws {
+        let jwt = "eyJ" + String(repeating: "a", count: 150) + "." + String(repeating: "b", count: 140)
+        let filler = " " + String(repeating: "z ", count: 37)
+        let text = "usage unavailable " + jwt + filler + "sk-abcdefghijklmnopqrstu tail"
+        let obj: [String: Any] = ["type": "result", "result": text, "is_error": false, "num_turns": 0,
+                                  "total_cost_usd": 0, "local_command": "usage"]
+        let stdout = try JSONSerialization.data(withJSONObject: obj)
+        do {
+            _ = try ClaudeCodeProvider.parseUsageCommandOutput(stdout: stdout, stderr: Data(), exitCode: 0, authStatus: nil)
+            Issue.record("expected a no-usage error")
+        } catch let error as ProviderError {
+            let detail = try #require(error.diagnosticDetail)
+            #expect(!detail.contains("abcdefghij"), "key stub leaked: \(detail)")
+            #expect(detail.contains("[REDACTED_JWT]"))
+        }
+    }
+
+    @Test("RR-SEC-01/02: Claude failures are classified from the raw text (login keywords inside token values still mean login) and redacted exactly once")
+    func claudeClassifiesRawTextThenRedactsOnce() throws {
+        func fail(_ text: String) throws -> ProviderError {
+            let obj: [String: Any] = ["type": "result", "result": text, "is_error": true, "num_turns": 0,
+                                      "total_cost_usd": 0, "local_command": "usage"]
+            let stdout = try JSONSerialization.data(withJSONObject: obj)
+            do {
+                _ = try ClaudeCodeProvider.parseUsageCommandOutput(stdout: stdout, stderr: Data(), exitCode: 1, authStatus: nil)
+            } catch let error as ProviderError {
+                return error
+            }
+            Issue.record("expected a ProviderError for: \(text)")
+            return ProviderError(provider: .claudeCode, kind: .processFailed, userMessage: "")
+        }
+        for text in ["refresh_token: invalid_grant", "auth_token=expired", "OAuth token: expired_or_revoked_by_admin"] {
+            let err = try fail(text)
+            #expect(err.kind == .authRequired, "\(text) -> \(err.kind)")
+            #expect(err.suggestsLoginCommand)
+        }
+        // The value is still masked in what the user sees.
+        let masked = try fail("request failed refresh_token=opaque_refresh_value_123")
+        #expect(!(masked.diagnosticDetail ?? "").contains("opaque_refresh_value_123"))
+        // Redacted once: the auth scheme survives (a second pass would turn it into "[REDACTED] [REDACTED]").
+        let bearer = try fail("upstream said Authorization: Bearer abcdefghijklmnopqrstuvwxyz and gave up")
+        let detail = try #require(bearer.diagnosticDetail)
+        #expect(detail.contains("Bearer [REDACTED]"))
+        #expect(!detail.contains("abcdefghijklmnop"))
+    }
+
+    @Test("SEC-B19-03: ProviderError.userMessage is sanitized and length-capped like diagnosticDetail")
+    func userMessageSanitized() {
+        let err = ProviderError(
+            provider: .codex, kind: .processFailed,
+            userMessage: "第一行\n第二行 token=abcdef1234567890 " + String(repeating: "长", count: 400)
+        )
+        #expect(!err.userMessage.contains("\n"))
+        #expect(!err.userMessage.contains("abcdef1234567890"))
+        #expect(err.userMessage.count <= 200)
+        let plain = ProviderError(provider: .claudeCode, kind: .authRequired, userMessage: "Claude Code 未登录，请在终端运行 claude auth login 登录")
+        #expect(plain.userMessage == "Claude Code 未登录，请在终端运行 claude auth login 登录")
+    }
+
+    @Test("UX-B19-01: labelled-tile countdown keeps 9h 59m, rounds 10–24 h up to whole hours, then matches the main tiles")
+    func labeledCountdown() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ seconds: TimeInterval) -> String? {
+            QuotaFormatter.formatLabeledCountdown(for: .scheduled(now.addingTimeInterval(seconds)), now: now)
+        }
+        func short(_ seconds: TimeInterval) -> String? {
+            QuotaFormatter.formatShortCountdown(for: .scheduled(now.addingTimeInterval(seconds)), now: now)
+        }
+        #expect(at(45 * 60) == short(45 * 60))
+        #expect(at(9 * 3_600 + 59 * 60) == "9h 59m")
+        #expect(at(10 * 3_600) == "10h")
+        #expect(at(10 * 3_600 + 1) == "11h")
+        #expect(at(23 * 3_600 + 59 * 60) == "24h")
+        #expect(at(86_400) == short(86_400))
+        #expect(at(6 * 86_400 + 23 * 3_600) == short(6 * 86_400 + 23 * 3_600))
+        #expect(at(-5) == "Now")
+        #expect(QuotaFormatter.formatLabeledCountdown(for: .untouched, now: now) == nil)
+        #expect(QuotaFormatter.formatLabeledCountdown(for: .unknown, now: now) == nil)
+    }
+
+    @Test("QUAL-B19-04: menu bar strip greys every cell of stale data (no recovery countdown) and marks window-less data unavailable")
+    @MainActor
+    func menuBarStripStaleAndUnavailable() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-b19fix-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefs = AppPreferences(defaults: defaults)
+
+        func window(_ id: String, _ fraction: Double, minutes: Int, reset: QuotaResetState) -> QuotaWindow {
+            QuotaWindow(id: id, label: minutes == 300 ? "5小时额度" : "每周额度", shortLabel: minutes == 300 ? "5小时" : "每周",
+                        remainingFraction: fraction, resetState: reset, windowMinutes: minutes)
+        }
+        let codex = ProviderSnapshot(providerID: .codex, groups: [QuotaGroup(id: "c", title: "Codex", windows: [
+            window("5h", 0.0, minutes: 300, reset: .scheduled(Date().addingTimeInterval(72 * 60))),
+            window("7d", 0.44, minutes: 10_080, reset: .unknown),
+        ])])
+        let netErr = ProviderError(provider: .codex, kind: .networkFailure, userMessage: "网络异常")
+        let empty = ProviderSnapshot(providerID: .antigravity, groups: [])
+        let store = UsageStore(
+            providers: [
+                SequenceProvider(id: .codex, [.success(codex), .failure(netErr)]),
+                MockProvider(id: .antigravity, result: .success(empty)),
+            ],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir),
+            isProviderInstalled: { _ in true },
+            autoStartTimers: false
+        )
+        defer { store.shutdown() }
+        prefs.enabledProviders = [.codex, .antigravity]
+
+        for _ in 0..<2 {
+            store.refreshAll(force: true)
+            for _ in 0..<100 where store.isAnyRefreshing {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        let items = store.menuBarStripItems
+        #expect(items.map(\.provider) == [.codex, .antigravity])
+        #expect(items[0].content == .quotas(fiveHour: .percent(0, .stale), weekly: .percent(44, .stale)))
+        #expect(items[1].content == .unavailable)
     }
 }

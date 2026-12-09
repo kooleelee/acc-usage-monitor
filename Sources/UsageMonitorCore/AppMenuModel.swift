@@ -14,6 +14,7 @@ public enum AppMenuAction: Hashable, Sendable {
     case toggleProvider(ProviderID)
     case toggleAllProviders
     case selectPinMode(WidgetPinMode)
+    case selectCardStyle(WidgetCardStyle)
     case selectRefreshInterval(Int)
     case quit
 }
@@ -57,6 +58,10 @@ public enum AppMenuModel {
             .item(title: mode.title, action: .selectPinMode(mode), isEnabled: true, isChecked: prefs.pinMode == mode)
         }
 
+        let cardStyleEntries: [AppMenuEntry] = WidgetCardStyle.allCases.map { style in
+            .item(title: style.title, action: .selectCardStyle(style), isEnabled: true, isChecked: prefs.cardStyle == style)
+        }
+
         let intervalEntries: [AppMenuEntry] = AppPreferences.refreshIntervalPresets.map { mins in
             .item(
                 title: "每 \(mins) 分钟",
@@ -83,6 +88,7 @@ public enum AppMenuModel {
             ),
             .separator,
             .submenu(title: "监控服务", entries: providerEntries),
+            .submenu(title: "卡片样式", entries: cardStyleEntries),
             .submenu(title: "窗口层级", entries: pinEntries),
             .submenu(title: "自动刷新频率", entries: intervalEntries),
             .separator,

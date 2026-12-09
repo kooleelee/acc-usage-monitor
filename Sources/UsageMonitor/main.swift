@@ -471,32 +471,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatusItemAppearance(force: Bool = false) {
         guard let button = statusItem?.button else { return }
-        let summary = store.menuBarSummaryText
         let showPercent = preferences.showPercentInMenuBar
-        let renderKey = "\(showPercent)|\(summary)"
+        let items = store.menuBarStripItems
+
+        // The tooltip / VoiceOver label also carry the refresh status and error text, which the strip key does not
+        // cover: update them on every call (cheap string compare) so they never stick at「刷新中…」(ARCH-B19-01).
+        let tooltip = statusItemTooltip
+        if force || button.toolTip != tooltip {
+            button.toolTip = tooltip
+            button.setAccessibilityLabel(tooltip)
+        }
+
+        let renderKey = "\(showPercent)|\(items)"
         if !force && lastStatusBarKey == renderKey {
             return
         }
         lastStatusBarKey = renderKey
 
-        let image = statusBarIcon
-        if button.image !== image {
-            button.image = image
-        }
-        button.toolTip = "AI 用量监测（5小时额度）：\(summary)"
-
-        if showPercent {
-            button.imagePosition = image != nil ? .imageLeading : .noImage
-            let text = (image != nil ? " " : "") + summary
+        if showPercent && !items.isEmpty {
+            // BL-019: provider marks + 5小时/每周 numbers coloured by tier replace the text summary.
+            button.image = nil
+            button.imagePosition = .noImage
+            button.attributedTitle = MenuBarStripRenderer.attributedString(for: items)
+        } else if showPercent {
+            button.image = statusBarIcon
+            button.imagePosition = statusBarIcon != nil ? .imageLeading : .noImage
             button.attributedTitle = NSAttributedString(
-                string: text,
+                string: (statusBarIcon != nil ? " " : "") + store.menuBarSummaryText,
                 attributes: [.font: statusBarFont]
             )
-        } else if image != nil {
+        } else if statusBarIcon != nil {
+            button.image = statusBarIcon
             button.imagePosition = .imageOnly
             button.attributedTitle = NSAttributedString()
             button.title = ""
         } else {
+            button.image = nil
             button.imagePosition = .noImage
             button.attributedTitle = NSAttributedString()
             button.title = "用量"
@@ -504,6 +514,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.sizeToFit()
         button.needsLayout = true
         button.needsDisplay = true
+    }
+
+    /// 菜单栏悬停说明：每个服务一行，写全服务名与两个额度（横条里只有图标和数字）。
+    private var statusItemTooltip: String {
+        let enabled = store.enabledProviderOrder
+        guard !enabled.isEmpty else { return "AI 用量监测：未选择监控服务" }
+        let lines = enabled.map { id -> String in
+            let st = store.state(for: id)
+            guard let group = st.snapshot?.groups.first(where: { !$0.windows.isEmpty }) else {
+                if let err = st.status.error { return "\(id.displayName)：\(err.menuSummary)" }
+                return "\(id.displayName)：读取中…"
+            }
+            let parts = group.windows.prefix(2).map { "\($0.shortLabel) \($0.remainingPercent)%" }.joined(separator: " · ")
+            return "\(id.displayName)  \(parts)" + (st.status.error != nil ? "（刷新失败，旧数据）" : "")
+        }
+        return (["AI 用量监测 · \(store.headerStatusText)"] + lines).joined(separator: "\n")
     }
 
     private func syncRefreshSpinState() {
@@ -692,6 +718,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             setAllProvidersEnabled(!store.areAllProvidersEnabled)
         case let .selectPinMode(mode):
             preferences.pinMode = mode
+        case let .selectCardStyle(style):
+            uiState.expandedErrorProviderID = nil
+            preferences.cardStyle = style
         case let .selectRefreshInterval(mins):
             guard AppPreferences.refreshIntervalPresets.contains(mins) else { return }
             preferences.refreshIntervalMinutes = mins
