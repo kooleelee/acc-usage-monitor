@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### 文档
+- 中英说明书开头新增小组件截图（标准卡片、极简卡片、菜单栏额度横条，演示数据），在 GitHub 上按访问者的深浅外观自动切换。
+
 ### Known-Deferred（已登记延后项，待后续版本按需推进）
 - `V-07` [P2]：将可执行层 `AppDelegate` 四态休眠/唤醒状态机下沉至 `UsageMonitorCore` 补齐单测。
 - `V-08` [P2]（剩余部分）：沉淀三家 Provider 共享工具（`QuotaResetTimeParser`、`ProcessRunner` 交互会话抽象）。`ProviderRegistry` 与裸二进制 `--probe` 偏好域已在 BL-009 中完成。

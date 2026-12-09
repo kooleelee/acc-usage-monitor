@@ -6,6 +6,16 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 
 > The app's interface is currently in **Simplified Chinese** only.
 
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-light.png">
+  <img src="docs/images/widget-light.png" width="580" alt="AI Usage Monitor screenshot: standard card, mini card and menu bar strip">
+</picture>
+</p>
+
+<p align="center"><sub>Left: standard card · Top right: mini card · Bottom: menu bar strip (demo data; follows the system light/dark appearance)</sub></p>
+
 ## Features
 
 - **Reads the official local CLIs. You don't paste cookies or tokens.**
