@@ -6,9 +6,9 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-light.png">
-  <img src="docs/images/widget-light.png" width="654" alt="AI 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-overview-light.png">
+  <img src="docs/images/widget-overview-light.png" width="654" alt="AI 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
 </picture>
 </p>
 

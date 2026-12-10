@@ -8,9 +8,9 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-light.png">
-  <img src="docs/images/widget-light.png" width="654" alt="AI Usage Monitor screenshot: standard card, mini card and menu bar strip">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-overview-light.png">
+  <img src="docs/images/widget-overview-light.png" width="654" alt="AI Usage Monitor screenshot: standard card, mini card and menu bar strip">
 </picture>
 </p>
 
