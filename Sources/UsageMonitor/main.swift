@@ -494,10 +494,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.imagePosition = .noImage
             button.attributedTitle = MenuBarStripRenderer.attributedString(for: items)
         } else if showPercent {
+            // No service selected: the strip is empty, so say the monitor is paused.
             button.image = statusBarIcon
             button.imagePosition = statusBarIcon != nil ? .imageLeading : .noImage
             button.attributedTitle = NSAttributedString(
-                string: (statusBarIcon != nil ? " " : "") + store.menuBarSummaryText,
+                string: (statusBarIcon != nil ? " " : "") + UsageStore.pausedMenuBarText,
                 attributes: [.font: statusBarFont]
             )
         } else if statusBarIcon != nil {

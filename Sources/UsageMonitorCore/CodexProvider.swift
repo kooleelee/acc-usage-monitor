@@ -68,22 +68,8 @@ public struct CodexProvider: UsageProvider, Sendable {
 
         let terminationGuard = ProcessTerminationGuard(process: process)
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
-                    do {
-                        let snapshot = try self.fetchSynchronously(
-                            process: process,
-                            terminationGuard: terminationGuard
-                        )
-                        continuation.resume(returning: snapshot)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
-            }
-        } onCancel: {
-            terminationGuard.abort(reason: .cancelled)
+        return try await ProcessRunner.runDetached(terminationGuard: terminationGuard) {
+            try self.fetchSynchronously(process: process, terminationGuard: terminationGuard)
         }
     }
 
@@ -141,13 +127,7 @@ public struct CodexProvider: UsageProvider, Sendable {
         }
 
         let deadline = UptimeClock.now() + timeoutSeconds
-        let timeoutWork = DispatchWorkItem {
-            terminationGuard.abort(reason: .timeout)
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + timeoutSeconds,
-            execute: timeoutWork
-        )
+        let timeoutWork = ProcessRunner.armTimeout(timeoutSeconds, for: terminationGuard)
         defer { timeoutWork.cancel() }
 
         func throwIfAborted() throws {
@@ -571,33 +551,21 @@ public struct CodexProvider: UsageProvider, Sendable {
     ) -> QuotaWindow {
         let clampedUsed = dto.usedPercent.isFinite ? min(max(dto.usedPercent, 0.0), 100.0) : 100.0
         let remainingFraction = QuotaWindow.clampFraction((100.0 - clampedUsed) / 100.0)
+        // A zero or negative duration carries no information: treat it as missing (BL-020, INV-5H).
+        let minutes = dto.windowDurationMins.flatMap { $0 > 0 ? $0 : nil }
         let (label, shortLabel) = labelsForDuration(
-            dto.windowDurationMins,
+            minutes,
             defaultLabel: defaultLabel,
             defaultShort: defaultShort
         )
-
-        let resetState: QuotaResetState
-        if let epoch = dto.resetsAt, epoch.isFinite {
-            if epoch <= Sanitizer.minValidEpochSeconds {
-                // Only report `.untouched` when quota is actually full (R2-22).
-                resetState = remainingFraction >= 0.999 ? .untouched : .unknown
-            } else if Sanitizer.isValidEpoch(epoch) {
-                resetState = .scheduled(Date(timeIntervalSince1970: epoch))
-            } else {
-                resetState = .unknown
-            }
-        } else {
-            resetState = remainingFraction >= 0.999 ? .untouched : .unknown
-        }
 
         return QuotaWindow(
             id: id,
             label: label,
             shortLabel: shortLabel,
             remainingFraction: remainingFraction,
-            resetState: resetState,
-            windowMinutes: dto.windowDurationMins
+            resetState: QuotaWindow.resetState(epoch: dto.resetsAt, remainingFraction: remainingFraction),
+            windowMinutes: minutes
         )
     }
 
@@ -622,7 +590,9 @@ public struct CodexProvider: UsageProvider, Sendable {
                 let h = mins / 60
                 return ("\(h)小时额度", "\(h)小时")
             }
-            return (defaultLabel, defaultShort)
+            // A known but unusual length gets its own name: the 5-hour / weekly defaults would contradict
+            // `windowMinutes` (a 45-minute window labelled 5 hours, BL-020 INV-5H).
+            return ("\(mins)分钟额度", "\(mins)分钟")
         }
     }
 }

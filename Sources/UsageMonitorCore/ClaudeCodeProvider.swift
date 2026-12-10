@@ -26,6 +26,8 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     /// Background runs never send error reports or self-update; verified not to affect live `/usage` data.
     static let quietEnvironment = ["DISABLE_ERROR_REPORTING": "1", "DISABLE_AUTOUPDATER": "1"]
     static let maxUsageOutputBytes = 262_144 // 256 KB
+    /// How far from now a reset date printed without a year may be before it is treated as unreadable (QUAL-20-02).
+    static let maxUndatedResetDistance: TimeInterval = 35 * 86_400
     static let maxAuthOutputBytes = 65_536 // 64 KB
 
     /// Title has no colon and is bounded, so there are no overlapping quantifiers (RV1-01: no catastrophic backtracking).
@@ -320,7 +322,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         }
 
         let text = dto?.result ?? ""
-        let loginExpiresAt = dto?.credentialExpiresAt.flatMap(parseISODate)
+        let loginExpiresAt = dto?.credentialExpiresAt.flatMap(QuotaWindow.parseISO8601)
         let loginEnded = loginExpiresAt.map { now >= $0 } ?? false
         if exitCode == 0, let dto, dto.isError != true, !loginEnded {
             let parsed = parseUsageText(text, now: now)
@@ -342,8 +344,10 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         // Keep the raw text (capped at the redaction input limit) for classification: redacting first would mask
         // keywords such as `invalid_grant` / `expired` sitting in a `token: …` value and turn a login problem into a
         // generic failure (RR-SEC-01). ProviderError.init redacts the whole text once before shortening it to 280,
-        // so a key cut at the display limit still never leaks (SEC-B19-02).
-        let snippet = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Sanitizer.maxRedactionInputLength))
+        // so a key cut at the display limit still never leaks (SEC-B19-02). Not cut here: the redaction cuts after it
+        // removes ANSI and invisible marks, so a cut never lands inside a key it cannot see (SEC-20-01, RR-21-01).
+        // The text is already bounded by `maxUsageOutputBytes`.
+        let snippet = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // The CLI answered normally but printed no quota line: it could not fetch usage and had no recent snapshot.
         let noUsageData = exitCode == 0 && dto != nil && dto?.isError != true && !hasUsedPercent(text)
@@ -379,11 +383,8 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
 
         var detail = snippet.isEmpty ? stderrText : snippet
         if detail.isEmpty, dto == nil {
-            detail = String(
-                (String(data: stdout, encoding: .utf8) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(Sanitizer.maxRedactionInputLength)
-            )
+            // Not cut here either; see `snippet` (RR-21-01).
+            detail = (String(data: stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if detail.isEmpty {
             detail = "claude 退出码 \(exitCode)"
@@ -431,7 +432,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                     resetState = .unknown
                 }
             } else {
-                resetState = remaining >= QuotaWindow.fullQuotaThreshold ? .untouched : .unknown
+                resetState = QuotaWindow.resetState(epoch: nil, remainingFraction: remaining)
             }
             windows.append(
                 QuotaWindow(
@@ -530,11 +531,17 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         calendar.timeZone = timeZone
         let today = calendar.dateComponents([.year, .month, .day], from: now)
 
-        var components = DateComponents()
-        components.hour = hour24
-        components.minute = minute
-        components.second = 0
-        let hasDate: Bool
+        /// The wall-clock time on the given day, or nil for overflowed dates (e.g. Feb 31) and nonexistent DST-gap
+        /// times instead of silently shifting them.
+        func wallClock(year: Int, month: Int, day: Int) -> Date? {
+            let components = DateComponents(year: year, month: month, day: day, hour: hour24, minute: minute, second: 0)
+            guard let date = calendar.date(from: components) else { return nil }
+            let check = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+            guard check.month == month, check.day == day, check.hour == hour24, check.minute == minute else { return nil }
+            return date
+        }
+
+        guard let thisYear = today.year, let thisMonth = today.month, let thisDay = today.day else { return nil }
         if let monthName = group(1) {
             let prefix = String(monthName.lowercased().prefix(3))
             guard let monthIndex = monthPrefixes.firstIndex(of: prefix),
@@ -542,29 +549,26 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             else {
                 return nil
             }
-            components.year = group(3).flatMap(Int.init) ?? today.year
-            components.month = monthIndex + 1
-            components.day = day
-            hasDate = true
-        } else {
-            components.year = today.year
-            components.month = today.month
-            components.day = today.day
-            hasDate = false
+            if let year = group(3).flatMap(Int.init) {
+                return wallClock(year: year, month: monthIndex + 1, day: day)
+            }
+            // No year: the occurrence nearest to now. Around New Year `Jan 2` is next year's (and a stale `Dec 30`
+            // last year's), whichever zone decided that the year was not worth printing (BL-020, INV-RESET-ROUNDTRIP).
+            // Quota windows reset within a week, so a nearest date more than 35 days away means this year's date does
+            // not exist (Feb 29, a DST gap): unknown, never a date in another year (QUAL-20-02).
+            guard let nearest = [thisYear - 1, thisYear, thisYear + 1]
+                .compactMap({ wallClock(year: $0, month: monthIndex + 1, day: day) })
+                .min(by: { abs($0.timeIntervalSince(now)) < abs($1.timeIntervalSince(now)) }),
+                abs(nearest.timeIntervalSince(now)) <= Self.maxUndatedResetDistance
+            else { return nil }
+            return nearest
         }
 
-        guard var date = calendar.date(from: components) else { return nil }
-        // Reject overflowed dates (e.g. Feb 31) and nonexistent DST-gap times instead of silently shifting them.
-        let check = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
-        guard check.month == components.month,
-              check.day == components.day,
-              check.hour == components.hour,
-              check.minute == components.minute
-        else {
-            return nil
-        }
-        if !hasDate, date < now, let next = calendar.date(byAdding: .day, value: 1, to: date) {
-            date = next
+        // Time only (an older output form; current CLIs print a date): today while still ahead, otherwise tomorrow.
+        // The text cannot tell "just passed" from "in almost a day"; see Known-Deferred B20-TIMEONLY.
+        guard let date = wallClock(year: thisYear, month: thisMonth, day: thisDay) else { return nil }
+        if date < now {
+            return calendar.date(byAdding: .day, value: 1, to: date)
         }
         return date
     }
@@ -625,16 +629,6 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     private static func hasUsedPercent(_ text: String) -> Bool {
         guard let regex = anyUsedPercentRegex else { return false }
         return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-    }
-
-    private static func parseISODate(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFraction.date(from: trimmed) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: trimmed)
     }
 
     private static func normalizeSpaces(_ text: String) -> String {

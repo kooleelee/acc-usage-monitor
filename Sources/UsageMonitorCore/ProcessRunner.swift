@@ -41,7 +41,9 @@ public final class BoundedDataBuffer: Sendable {
     /// Appends up to `maxBytes`. Returns `true` if limit was exceeded.
     @discardableResult
     public func append(_ chunk: Data) -> Bool {
-        state.withLock { s in
+        // An empty chunk drops nothing, so it never reports the limit as exceeded (BL-020, INV-BUF).
+        guard !chunk.isEmpty else { return false }
+        return state.withLock { s in
             let remaining = maxBytes - s.data.count
             if remaining <= 0 {
                 s.exceeded = true
@@ -224,6 +226,30 @@ public enum ProcessRunner {
     /// 也不再继承 shell 的当前目录，命令行工具不会读到那个目录里的项目级配置。（Claude 另用私有空目录。）
     public static let neutralWorkingDirectory = "/"
 
+    /// Runs a blocking subprocess `body` on a utility thread. Cancelling the calling Task aborts the child through
+    /// `terminationGuard`; the body sees the stop reason and unwinds. Shared by one-shot runs and the Codex session.
+    static func runDetached<T: Sendable>(
+        terminationGuard: ProcessTerminationGuard,
+        _ body: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(with: Result { try body() })
+                }
+            }
+        } onCancel: {
+            terminationGuard.abort(reason: .cancelled)
+        }
+    }
+
+    /// Aborts the child with `.timeout` after `seconds` unless the returned work item is cancelled first.
+    static func armTimeout(_ seconds: TimeInterval, for terminationGuard: ProcessTerminationGuard) -> DispatchWorkItem {
+        let work = DispatchWorkItem { terminationGuard.abort(reason: .timeout) }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: work)
+        return work
+    }
+
     /// Runs a one-shot CLI command with bounded stdout/stderr capture, timeout, and Swift Task cancellation.
     public static func runOneShot(
         executablePath: String,
@@ -250,27 +276,16 @@ public enum ProcessRunner {
 
         let terminationGuard = ProcessTerminationGuard(process: process)
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
-                    do {
-                        let result = try runOneShotSync(
-                            process: process,
-                            stdoutPipe: stdoutPipe,
-                            stderrPipe: stderrPipe,
-                            terminationGuard: terminationGuard,
-                            timeoutSeconds: timeoutSeconds,
-                            maxStdoutBytes: maxStdoutBytes,
-                            maxStderrBytes: maxStderrBytes
-                        )
-                        continuation.resume(returning: result)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
-            }
-        } onCancel: {
-            terminationGuard.abort(reason: .cancelled)
+        return try await runDetached(terminationGuard: terminationGuard) {
+            try runOneShotSync(
+                process: process,
+                stdoutPipe: stdoutPipe,
+                stderrPipe: stderrPipe,
+                terminationGuard: terminationGuard,
+                timeoutSeconds: timeoutSeconds,
+                maxStdoutBytes: maxStdoutBytes,
+                maxStderrBytes: maxStderrBytes
+            )
         }
     }
 
@@ -312,13 +327,7 @@ public enum ProcessRunner {
         }
 
         let deadline = UptimeClock.now() + timeoutSeconds
-        let timeoutWork = DispatchWorkItem {
-            terminationGuard.abort(reason: .timeout)
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + timeoutSeconds,
-            execute: timeoutWork
-        )
+        let timeoutWork = armTimeout(timeoutSeconds, for: terminationGuard)
         defer { timeoutWork.cancel() }
 
         // Single-threaded Darwin.poll() loop over both pipes before waitUntilExit() (R4-06).

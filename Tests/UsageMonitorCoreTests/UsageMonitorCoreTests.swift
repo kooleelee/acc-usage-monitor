@@ -4,6 +4,29 @@ import Darwin
 import Testing
 @testable import UsageMonitorCore
 
+/// Throwaway preferences for tests (`NEW-1`). A suite with a plain name leaves an empty plist in
+/// ~/Library/Preferences even after `removePersistentDomain` — cfprefsd writes it back after the test, so deleting
+/// the file does not help either. Storing the domain as an absolute-path plist inside a temporary folder and
+/// deleting the folder leaves nothing behind.
+final class TestDefaults {
+    let defaults: UserDefaults
+    private let directory: URL
+    private let suite: String
+
+    init() {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("usagemonitor-prefs-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        suite = directory.appendingPathComponent("prefs").path
+        defaults = UserDefaults(suiteName: suite)!
+    }
+
+    func remove() {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
 // MARK: - Codex JSON-RPC Parsing & Live Subprocess Reaping Tests
 
 @Suite("CodexProvider Parsing & Lifecycle")
@@ -672,9 +695,9 @@ struct UsageStoreTests {
     @MainActor
     @Test("BL-001: Tracks partial failure accurately and shows only 5-hour percent in menu bar")
     func partialFailureAndMenuBarSummary() async {
-        let suiteName = "com.koolee.usagemonitor.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("usagemonitor-store-\(UUID().uuidString)", isDirectory: true)
@@ -720,10 +743,10 @@ struct UsageStoreTests {
             try? await Task.sleep(for: .milliseconds(20))
         }
 
-        #expect(store.hasPartialFailure == true)
+        #expect(store.failedProviderIDs == [.codex])
         #expect(store.state(for: .codex).status.error?.kind == .timeout)
         #expect(store.state(for: .antigravity).snapshot?.fiveHourRemainingPercent == 90)
-        #expect(store.menuBarSummaryText == "Codex ! · Agy 90%")
+        #expect(store.stripFiveHourText == "Codex ! · Agy 90%")
         // BL-016: a single failing service is named in the shared status line.
         #expect(store.headerStatusText.hasPrefix("Codex 异常 · "))
 
@@ -788,9 +811,9 @@ struct UsageStoreTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         struct SlowMockProvider: UsageProvider {
@@ -1083,9 +1106,9 @@ struct Round4RegressionTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
         let cacheStore = UsageCacheStore(directory: dir)
 
@@ -1185,7 +1208,7 @@ struct MultiProviderMenuBarTests {
         #expect(snap.badges.map(\.text) == ["Ultra", "↻×3"])
     }
 
-    @Test("Three-provider menu bar summary uses unambiguous Codex / Claude / Agy prefixes")
+    @Test("Three-provider menu bar strip lists Codex / Claude / Agy in order")
     @MainActor
     func threeProviderMenuBarSummary() async throws {
         let dir = FileManager.default.temporaryDirectory
@@ -1193,9 +1216,9 @@ struct MultiProviderMenuBarTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         struct StaticMock: UsageProvider {
@@ -1228,16 +1251,16 @@ struct MultiProviderMenuBarTests {
             try? await Task.sleep(for: .milliseconds(20))
         }
 
-        #expect(store.menuBarSummaryText == "Codex 45% · Claude 82% · Agy 90%")
+        #expect(store.stripFiveHourText == "Codex 45% · Claude 82% · Agy 90%")
         store.shutdown()
     }
 
     @Test("AppPreferences persists enabledProviders across default, subset, empty set, and unknown raw values")
     @MainActor
     func enabledProvidersPersistenceEdgeCases() {
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
 
         // 1. Fresh defaults -> all 3 providers enabled
         let p1 = AppPreferences(defaults: defaults)
@@ -1269,9 +1292,9 @@ struct MultiProviderMenuBarTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         final class SpyProvider: UsageProvider, @unchecked Sendable {
@@ -1334,7 +1357,7 @@ struct MultiProviderMenuBarTests {
         #expect(claudeSpy.calls == 0)
         #expect(store.enabledProviderOrder == [.codex, .antigravity])
         #expect(store.hasAnyError == false)
-        #expect(store.menuBarSummaryText == "Codex 70% · Agy 90%")
+        #expect(store.stripFiveHourText == "Codex 70% · Agy 90%")
 
         // Re-enable Claude Code -> triggers fetch ONLY for Claude Code, surfaces its auth error
         store.setProviderEnabled(.claudeCode, enabled: true, refreshIfEnabled: true)
@@ -1344,24 +1367,24 @@ struct MultiProviderMenuBarTests {
         #expect(claudeSpy.calls == 1)
         #expect(codexSpy.calls == 1)
         #expect(store.hasAnyError == true)
-        #expect(store.hasPartialFailure == true)
-        #expect(store.menuBarSummaryText == "Codex 70% · Claude ! · Agy 90%")
+        #expect(store.failedProviderIDs == [.claudeCode])
+        #expect(store.stripFiveHourText == "Codex 70% · Claude ! · Agy 90%")
 
         // Disable Claude Code again -> immediately clears hasAnyError & drops from menu bar
         store.setProviderEnabled(.claudeCode, enabled: false)
         #expect(store.hasAnyError == false)
-        #expect(store.hasPartialFailure == false)
-        #expect(store.menuBarSummaryText == "Codex 70% · Agy 90%")
+        #expect(store.failedProviderIDs.isEmpty)
+        #expect(store.stripFiveHourText == "Codex 70% · Agy 90%")
 
         // Disable Codex -> 1 provider left (Antigravity only)
         store.setProviderEnabled(.codex, enabled: false)
         #expect(store.enabledProviderOrder == [.antigravity])
-        #expect(store.menuBarSummaryText == "Agy 90%")
+        #expect(store.stripFiveHourText == "Agy 90%")
 
         // Disable Antigravity -> 0 providers left (empty state, zero requests on refreshAll/stale check)
         store.setProviderEnabled(.antigravity, enabled: false)
         #expect(store.enabledProviderOrder.isEmpty)
-        #expect(store.menuBarSummaryText == "已暂停")
+        #expect(store.stripFiveHourText == "已暂停")
         #expect(store.headerStatusText == "未选择服务")
         #expect(store.hasAnyError == false)
 
@@ -1400,9 +1423,9 @@ struct MultiProviderMenuBarTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
         let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
 
@@ -1624,9 +1647,9 @@ struct MultiProviderMenuBarTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         var hitsA = 0
@@ -1654,7 +1677,7 @@ struct MultiProviderMenuBarTests {
         prefs.removeRefreshIntervalObserver(idB)
     }
 
-    @Test("BL-001 regression: fiveHourRemainingPercent and menu bar summary ignore non-5h windows")
+    @Test("BL-001 regression: the menu bar 5-hour cell ignores non-5h windows")
     @MainActor
     func menuBarSummaryOnlyDisplaysFiveHourQuota() async {
         let dir = FileManager.default.temporaryDirectory
@@ -1662,9 +1685,9 @@ struct MultiProviderMenuBarTests {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         let weeklyOnlySnap = ProviderSnapshot(
@@ -1711,7 +1734,7 @@ struct MultiProviderMenuBarTests {
             try? await Task.sleep(for: .milliseconds(15))
         }
 
-        #expect(store.menuBarSummaryText == "Codex -- · Claude 64%")
+        #expect(store.stripFiveHourText == "Codex -- · Claude 64%")
         store.shutdown()
     }
 
@@ -1723,9 +1746,9 @@ struct MultiProviderMenuBarTests {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
         let cacheStore = UsageCacheStore(directory: dir)
 
@@ -1770,9 +1793,9 @@ struct MultiProviderMenuBarTests {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         func makeSnap(_ id: ProviderID) -> ProviderSnapshot {
@@ -1820,16 +1843,16 @@ struct MultiProviderMenuBarTests {
         #expect(store.areAllProvidersEnabled == true)
         #expect(store.enabledProviderOrder.count == 3)
 
-        // And enableAllProviders() restores from partial selection
+        // And enabling all restores from partial selection
         store.setProviderEnabled(.antigravity, enabled: false, refreshIfEnabled: false)
         #expect(store.areAllProvidersEnabled == false)
-        store.enableAllProviders(refreshNewlyEnabled: false)
+        store.setAllProvidersEnabled(true, refreshNewlyEnabled: false)
         #expect(store.areAllProvidersEnabled == true)
 
         store.shutdown()
     }
 
-    @Test("Consecutive equal-width 5h percentage updates trigger onStatusSummaryChanged and update menuBarSummaryText immediately")
+    @Test("Consecutive equal-width 5h percentage updates trigger onStatusSummaryChanged and update the menu bar strip immediately")
     @MainActor
     func menuBarSummaryUpdatesImmediatelyAcrossConsecutiveRefreshes() async {
         let dir = FileManager.default.temporaryDirectory
@@ -1837,9 +1860,9 @@ struct MultiProviderMenuBarTests {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         final class SequenceAgyProvider: UsageProvider, @unchecked Sendable {
@@ -1881,7 +1904,7 @@ struct MultiProviderMenuBarTests {
 
         var summariesObserved: [String] = []
         store.onStatusSummaryChanged = { [weak store] in
-            if let text = store?.menuBarSummaryText {
+            if let text = store?.stripFiveHourText {
                 summariesObserved.append(text)
             }
         }
@@ -1891,14 +1914,14 @@ struct MultiProviderMenuBarTests {
             try? await Task.sleep(for: .milliseconds(15))
         }
         #expect(store.state(for: .antigravity).snapshot?.fiveHourRemainingPercent == 18)
-        #expect(store.menuBarSummaryText == "Agy 18%")
+        #expect(store.stripFiveHourText == "Agy 18%")
 
         store.refreshAll(force: true)
         for _ in 0..<40 where store.isAnyRefreshing {
             try? await Task.sleep(for: .milliseconds(15))
         }
         #expect(store.state(for: .antigravity).snapshot?.fiveHourRemainingPercent == 11)
-        #expect(store.menuBarSummaryText == "Agy 11%")
+        #expect(store.stripFiveHourText == "Agy 11%")
         #expect(summariesObserved.contains("Agy 18%"))
         #expect(summariesObserved.last == "Agy 11%")
 
@@ -2450,11 +2473,18 @@ struct DeferredBatchOneTests {
         _ = Sanitizer.redactSensitiveInfo(run, maxLength: 280)
         #expect(Date().timeIntervalSince(t0) < 0.5)
 
-        let huge = String(repeating: "x", count: 300_000) + "@example.com"
+        // A space just inside the scan limit, so the whole 64 KB is scanned rather than replaced by the
+        // no-break note (QUAL-20-01): this is the worst case the linear-time claim is about.
+        let huge = String(repeating: "x", count: Sanitizer.maxRedactionInputLength - 10) + " "
+            + String(repeating: "x", count: 300_000) + "@example.com"
         t0 = Date()
         let hugeOut = Sanitizer.redactSensitiveInfo(huge, maxLength: 280)
         #expect(Date().timeIntervalSince(t0) < 2.5) // ~0.6s measured; generous for parallel test runs
         #expect(hugeOut.count <= 280)
+        #expect(hugeOut.hasPrefix("xxx") && hugeOut != Sanitizer.omittedUnbrokenOutput)
+        // No whitespace at all within the limit: a fixed note, never an empty detail or a cut-off fragment.
+        let unbroken = String(repeating: "y", count: 70_000)
+        #expect(Sanitizer.redactSensitiveInfo(unbroken) == Sanitizer.omittedUnbrokenOutput)
     }
 
     @Test("C-06: subprocess deadlines use the uptime clock (stops in sleep), which moves forward like DispatchTime")
@@ -2507,9 +2537,9 @@ struct DeferredBatchOneTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-f08-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
         prefs.enabledProviders = [.codex, .antigravity]
 
@@ -2530,7 +2560,7 @@ struct DeferredBatchOneTests {
 
         // Automatic refresh off (asleep / locked / hidden everywhere): nothing is scheduled.
         #expect(store.scheduledResetRefreshDate == nil)
-        store.resumeTimers(refreshIfStale: false)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
         let resetAt = clock.date.addingTimeInterval(100)
         let fire = try #require(store.scheduledResetRefreshDate)
         #expect(fire >= resetAt.addingTimeInterval(UsageStore.resetRefreshDelayRange.lowerBound - 0.01))
@@ -2561,7 +2591,7 @@ struct DeferredBatchOneTests {
 
         // Paused (asleep / locked): an enabled, due service still gets no request, and no timer is left.
         clock.date = agyReset.addingTimeInterval(40)
-        store.pauseTimers()
+        store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
         #expect(store.scheduledResetRefreshDate == nil)
         #expect(store.providersDueForResetRefresh(at: clock.date, settle: UsageStore.resetRefreshDelayRange.lowerBound) == [.antigravity])
         store.fireResetRefresh()
@@ -2569,7 +2599,7 @@ struct DeferredBatchOneTests {
         #expect(codex.fetchCount == 2 && agy.fetchCount == 1)
 
         // Resumed: now it is refreshed once.
-        store.resumeTimers(refreshIfStale: false)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
         store.fireResetRefresh()
         for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
         #expect(agy.fetchCount == 2)
@@ -2581,9 +2611,9 @@ struct DeferredBatchOneTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-bl016-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
         prefs.enabledProviders = [.codex]
 
@@ -2617,9 +2647,9 @@ struct GeneralCompatibilityTests {
         #expect(AppPreferences.installedProvidersDefault(isInstalled: { _ in false }) == Set(ProviderID.allCases))
         #expect(AppPreferences.installedProvidersDefault(isInstalled: { _ in true }) == Set(ProviderID.allCases))
 
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let fresh = AppPreferences(defaults: defaults, defaultEnabledProviders: { [.codex] })
         #expect(fresh.enabledProviders == [.codex])
         // Not persisted: a CLI installed later is picked up on the next launch.
@@ -2630,7 +2660,9 @@ struct GeneralCompatibilityTests {
         #expect(AppPreferences(defaults: defaults, defaultEnabledProviders: { [.claudeCode] }).enabledProviders == [.codex, .antigravity])
         #expect(AppPreferences.loadPersistedEnabledProviders(defaults: defaults, fallback: { [] }) == [.codex, .antigravity])
         // Without a fallback the historical default (all services) stays.
-        #expect(AppPreferences(defaults: UserDefaults(suiteName: "UsageMonitorTests.\(UUID().uuidString)")!).enabledProviders == Set(ProviderID.allCases))
+        let untouched = TestDefaults()
+        defer { untouched.remove() }
+        #expect(AppPreferences(defaults: untouched.defaults).enabledProviders == Set(ProviderID.allCases))
     }
 
     @Test("Menus mark services whose CLI is missing, and pick up an install on the next check")
@@ -2638,9 +2670,9 @@ struct GeneralCompatibilityTests {
     func notInstalledMenuTitles() {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-bl007-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
 
         final class Installed: @unchecked Sendable {
             private let lock = NSLock()
@@ -2730,9 +2762,9 @@ struct SharedMenuModelTests {
     func sharedMenuEntries() {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-f11-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
 
         let prefs = AppPreferences(defaults: defaults)
         let store = UsageStore(
@@ -2832,9 +2864,9 @@ struct FullAuditFixTests {
     @Test("QUAL-1: picking the interval or window level that is already selected notifies nobody; clamped values notify once")
     @MainActor
     func reselectingCurrentValueIsANoOp() {
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         var intervalHits = 0
@@ -2947,7 +2979,6 @@ struct UrgencyFirstPresentationTests {
         // Stale data wins over everything; the weekly cell itself is never "capped".
         #expect(agy.cellStyle(for: agy.windows[0], isStale: true) == .stale)
         #expect(agy.cellStyle(for: agy.windows[1], isStale: true) == .stale)
-        #expect(QuotaCellStyle.stale.isDimmed && QuotaCellStyle.capped.isDimmed && !QuotaCellStyle.tier(.critical).isDimmed)
 
         // Only the main weekly window caps the 5-hour one: an exhausted per-model weekly (Claude Opus) does not.
         let claude = QuotaGroup(id: "c", title: "Claude", windows: [
@@ -2986,9 +3017,9 @@ struct UrgencyFirstPresentationTests {
     @Test("Card style persists under its own key and ignores the legacy displayMode value")
     @MainActor
     func cardStylePersistence() {
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         defaults.set("compact", forKey: "usageMonitor.displayMode")
 
         let p1 = AppPreferences(defaults: defaults)
@@ -3004,9 +3035,9 @@ struct UrgencyFirstPresentationTests {
     func menuBarStrip() async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-bl019-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         let reset = Date().addingTimeInterval(72 * 60)
@@ -3143,6 +3174,22 @@ struct BL019AuditFixTests {
         }
     }
 
+    @Test("NEW-1: tests create preferences only through TestDefaults, which keeps them out of ~/Library/Preferences")
+    func testPreferencesStayInTemporaryFolder() throws {
+        let source = try String(contentsOfFile: #filePath, encoding: .utf8)
+        // The helper itself is the only place allowed to open a suite (the literal below is split so it doesn't count).
+        #expect(source.components(separatedBy: "UserDefaults(" + "suiteName:").count - 1 == 1)
+        #expect(!source.contains("removePersistentDomain(forName: " + "suiteName)"))
+
+        let t = TestDefaults()
+        t.defaults.set(7, forKey: "probe")
+        #expect(t.defaults.integer(forKey: "probe") == 7)
+        let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
+        let leaked = try FileManager.default.contentsOfDirectory(atPath: prefsDir.path).filter { $0.hasPrefix("usagemonitor-prefs-") }
+        #expect(leaked.isEmpty)
+        t.remove()
+    }
+
     @Test("RR-SEC-01/02: Claude failures are classified from the raw text (login keywords inside token values still mean login) and redacted exactly once")
     func claudeClassifiesRawTextThenRedactsOnce() throws {
         func fail(_ text: String) throws -> ProviderError {
@@ -3211,9 +3258,9 @@ struct BL019AuditFixTests {
     func menuBarStripStaleAndUnavailable() async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-b19fix-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let suiteName = "UsageMonitorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let testDefaults = TestDefaults()
+        let defaults = testDefaults.defaults
+        defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
         func window(_ id: String, _ fraction: Double, minutes: Int, reset: QuotaResetState) -> QuotaWindow {

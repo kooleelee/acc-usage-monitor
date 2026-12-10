@@ -412,6 +412,10 @@ struct WidgetView: View {
                 PlaceholderTile(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
             }
             .help(state.isRefreshing ? "读取中…" : "暂无数据")
+            // VoiceOver: one element naming the service and its state, not just the name (UX-20-01).
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(id.displayName)
+            .accessibilityValue(state.isRefreshing ? "读取中" : "暂无数据")
         }
     }
 
@@ -584,13 +588,20 @@ struct WidgetView: View {
             } else if let error = state.status.error {
                 miniErrorCell(id, error: error, isRetrying: state.isRefreshing)
             } else {
-                ForEach(0..<2, id: \.self) { _ in
-                    Text("–")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.primary.opacity(0.25))
-                        .frame(width: CardMetrics.miniCell, alignment: .leading)
+                // Same spacing as the row, so the layout is unchanged; grouped so VoiceOver reads the service and its
+                // state instead of two dashes (the mark beside it is hidden from VoiceOver, UX-20-01).
+                HStack(spacing: CardMetrics.miniGap) {
+                    ForEach(0..<2, id: \.self) { _ in
+                        Text("–")
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color.primary.opacity(0.25))
+                            .frame(width: CardMetrics.miniCell, alignment: .leading)
+                    }
                 }
                 .help(state.isRefreshing ? "读取中…" : "暂无数据")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(id.displayName)
+                .accessibilityValue(state.isRefreshing ? "读取中" : "暂无数据")
             }
         }
         .frame(height: CardMetrics.miniRowHeight)

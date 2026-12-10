@@ -469,37 +469,13 @@ public struct AntigravityProvider: UsageProvider, Sendable {
         return desc.replacingOccurrences(of: "Models within this group: ", with: "")
     }
 
-    private static let isoFractionalStrategy = Date.ISO8601FormatStyle()
-        .year().month().day()
-        .time(includingFractionalSeconds: true)
-        .timeZone(separator: .colon)
-    private static let isoStandardStrategy = Date.ISO8601FormatStyle()
-
     static func parseResetTime(_ raw: String?, remainingFraction: Double) -> QuotaResetState {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return remainingFraction >= 0.999 ? .untouched : .unknown
+            return QuotaWindow.resetState(epoch: nil, remainingFraction: remainingFraction)
         }
-
-        let parsed: Date?
-        if let withFrac = try? Date(raw, strategy: isoFractionalStrategy) {
-            parsed = withFrac
-        } else if let standard = try? Date(raw, strategy: isoStandardStrategy) {
-            parsed = standard
-        } else {
-            parsed = nil
-        }
-
-        guard let date = parsed else {
-            return .unknown
-        }
-        let epoch = date.timeIntervalSince1970
-        if epoch <= Sanitizer.minValidEpochSeconds {
-            return remainingFraction >= 0.999 ? .untouched : .unknown
-        }
-        if Sanitizer.isValidEpoch(epoch) {
-            return .scheduled(date)
-        }
-        return .unknown
+        // An unreadable time is unknown, never "untouched".
+        guard let date = QuotaWindow.parseISO8601(raw) else { return .unknown }
+        return QuotaWindow.resetState(epoch: date.timeIntervalSince1970, remainingFraction: remainingFraction)
     }
 }
 

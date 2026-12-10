@@ -156,6 +156,24 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
     /// Normalize any full window to `.untouched` ("Full") — also applied to cached snapshots on decode.
     public static let fullQuotaThreshold = 0.999
 
+    /// The reset rule all three providers share (V-08, R2-22): no reset time, or the 1970 placeholder, means
+    /// untouched only when the window is actually full; a plausible date is scheduled; anything else is unknown.
+    static func resetState(epoch: Double?, remainingFraction: Double) -> QuotaResetState {
+        guard let epoch, epoch.isFinite, epoch > Sanitizer.minValidEpochSeconds else {
+            return remainingFraction >= fullQuotaThreshold ? .untouched : .unknown
+        }
+        return Sanitizer.isValidEpoch(epoch) ? .scheduled(Date(timeIntervalSince1970: epoch)) : .unknown
+    }
+
+    private static let isoWithFraction = Date.ISO8601FormatStyle().year().month().day()
+        .time(includingFractionalSeconds: true).timeZone(separator: .colon)
+
+    /// RFC 3339 / ISO 8601 timestamps with or without fractional seconds, as the CLIs print them.
+    static func parseISO8601(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try? Date(trimmed, strategy: isoWithFraction)) ?? (try? Date(trimmed, strategy: Date.ISO8601FormatStyle()))
+    }
+
     static func normalizedResetState(_ state: QuotaResetState, remainingFraction: Double) -> QuotaResetState {
         guard case .scheduled = state else { return state }
         // Same 0.999 threshold as the three provider parsers (F-05): 0.1%–0.5% real usage keeps its real countdown.
@@ -184,11 +202,22 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
         if let mins = windowMinutes {
             return (290...310).contains(mins)
         }
-        let lowerShort = shortLabel.lowercased()
-        return shortLabel == "5小时"
-            || lowerShort == "5h"
-            || label.contains("5小时")
-            || label.lowercased().contains("5h")
+        return shortLabel == "5小时" || shortLabel.lowercased() == "5h" || Self.labelMeansFiveHours(label)
+    }
+
+    /// `5h` / `5小时` as a whole number: `15h`, `2.5h` and `25小时` are other windows (BL-020, INV-5H).
+    static func labelMeansFiveHours(_ label: String) -> Bool {
+        let lower = label.lowercased()
+        for marker in ["5h", "5小时"] {
+            var start = lower.startIndex
+            while let found = lower.range(of: marker, range: start..<lower.endIndex) {
+                guard found.lowerBound > lower.startIndex else { return true }
+                let previous = lower[lower.index(before: found.lowerBound)]
+                if !previous.isNumber && previous != "." { return true }
+                start = lower.index(after: found.lowerBound)
+            }
+        }
+        return false
     }
 }
 
@@ -268,14 +297,6 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case providerID, badges, groups, fetchedAt, ordinaryUsageAllowed
-    }
-
-    /// Remaining percentage of the primary 5-hour quota window (simplified menu bar display, BL-001).
-    public var fiveHourRemainingPercent: Int? {
-        if let primary = groups.first?.windows.first(where: \.isFiveHourWindow) {
-            return primary.remainingPercent
-        }
-        return groups.lazy.flatMap(\.windows).first(where: \.isFiveHourWindow)?.remainingPercent
     }
 }
 
@@ -537,9 +558,11 @@ public enum Sanitizer {
     /// Optional prefix segments inside a quoted key (`"OPENAI_API_KEY"`, `'my-refresh-token'`). Each segment must end
     /// in a separator, so matching stays linear.
     private static let keyPrefix = #"(?:[A-Za-z0-9]+[_-])*"#
-    /// Unquoted keys may follow a prefix such as `OPENAI_` / `ANTHROPIC_`: `\b` fails there (`_` is a word char), so
-    /// only a letter or digit right before the name blocks the match.
-    private static let bareKeyStart = #"(?<![A-Za-z0-9])"#
+    /// Unquoted keys match wherever the name appears, after `OPENAI_` / `ANTHROPIC_` (`\b` fails there: `_` is a word
+    /// char) and also glued to a preceding letter or digit: invisible marks are removed before the rules run, so
+    /// `bin<NUL>PASSWORD=…` arrives as `binPASSWORD=…` and must still be masked (RR-21-02). This masks a few more
+    /// diagnostic words (`invalid_token: expired`), the safe direction (see B19-OVERMASK).
+    private static let bareKeyStart = ""
 
     private static let redactionRules: [(NSRegularExpression, String)] = {
         let allKeys = "(?:" + keyPrefix + ")(?:" + namedSecretKeys + "|" + genericSecretKeys + ")"
@@ -618,10 +641,21 @@ public enum Sanitizer {
 
     /// Strips ANSI, C0/C1 controls, line separators (U+2028/U+2029), and BiDi controls,
     /// collapses whitespace/newlines without bypassing `maxLength` (R2-05), and truncates by Character.
+    /// The result is a fixed point: sanitizing it again changes nothing (BL-020, INV-TEXT-4).
     public static func sanitizeText(_ input: String, maxLength: Int) -> String {
         guard maxLength > 0, !input.isEmpty else { return "" }
-        let withoutANSI = stripANSI(input)
+        // One pass can glue a combining mark, ZWJ or prepend mark onto a space it just emitted (`a \u{7F}\u{301}`
+        // becomes `a` + a space-with-accent cluster), so passes repeat until nothing changes. After the first pass
+        // every pass only removes scalars, so this always ends — normally after one extra, unchanged pass.
+        var current = sanitizePass(stripANSI(input), maxLength: maxLength)
+        while true {
+            let next = sanitizePass(current, maxLength: maxLength)
+            if next == current { return current }
+            current = next
+        }
+    }
 
+    private static func sanitizePass(_ withoutANSI: String, maxLength: Int) -> String {
         var cleaned = ""
         cleaned.reserveCapacity(min(withoutANSI.count, maxLength))
         var count = 0
@@ -688,10 +722,52 @@ public enum Sanitizer {
     /// this far in can only matter after very large redactions, while scanning it would cost time on hostile output.
     static let maxRedactionInputLength = 64 * 1024
 
+    /// Shown instead of a diagnostic whose scanned part is one unbroken run: there is no safe place to cut it.
+    static let omittedUnbrokenOutput = "（输出过长且没有分隔，已省略）"
+
+    /// Whitespace that no redaction rule's value spans (the rules' `\s` is wider), so it is a safe place to cut.
+    private static func isRedactionBreak(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains { s in
+            s.value == 0x20 || s.value == 0x09 || s.value == 0x0A || s.value == 0x0D || s.value == 0x2028 || s.value == 0x2029
+        }
+    }
+
+    /// Removes every invisible scalar `sanitizeText` would later delete, plus zero-width / default-ignorable marks, so
+    /// the rules see the text exactly as it will be displayed: a DEL, BiDi or zero-width mark inside a key would
+    /// otherwise hide it from the rules and then vanish from the display (SEC-20-02). Tabs and newlines stay, as the
+    /// separators the rules rely on. ZWJ, variation selectors and tags survive after non-ASCII text, where they build
+    /// emoji, but go after ASCII, where they could only split a key.
+    static func removingInvisibleScalars(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        var previousIsASCII = true
+        let scalars = Array(text.unicodeScalars)
+        for (index, scalar) in scalars.enumerated() {
+            let v = scalar.value
+            // Keycap emoji (`1️⃣`): digit/#/* + VS16 + U+20E3. The selector follows ASCII but builds an emoji here.
+            if v == 0xFE0F, index + 1 < scalars.count, scalars[index + 1].value == 0x20E3 {
+                out.append(scalar)
+                continue
+            }
+            let isControl = (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0x7F || (0x80...0x9F).contains(v)
+            let isBiDi = (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0x200E || v == 0x200F || v == 0x061C
+            let buildsEmoji = v == 0x200D || (0xFE00...0xFE0F).contains(v) || (0xE0020...0xE007F).contains(v)
+            if isControl || isBiDi { continue }
+            if scalar.properties.isDefaultIgnorableCodePoint && (!buildsEmoji || previousIsASCII) { continue }
+            out.append(scalar)
+            previousIsASCII = scalar.isASCII
+        }
+        return String(out)
+    }
+
     public static func redactSensitiveInfo(_ input: String, maxLength: Int = 280) -> String {
-        var text = stripANSI(input)
+        var text = removingInvisibleScalars(stripANSI(input))
         if text.count > maxRedactionInputLength {
             text = String(text.prefix(maxRedactionInputLength))
+            // The cut can split a secret below a rule's minimum length (6–12 characters), which the rules then miss.
+            // Drop the cut-off word so no fragment survives (BL-020, INV-REDACT-CUT). With no whitespace at all there
+            // is no safe cut: any shorter prefix could end inside a key, so show a fixed note instead (QUAL-20-01).
+            guard let lastBreak = text.lastIndex(where: isRedactionBreak) else { return omittedUnbrokenOutput }
+            text = String(text[..<lastBreak])
         }
         // Case-insensitive home path redaction for APFS (R2-07).
         let home = NSHomeDirectory()
@@ -715,10 +791,11 @@ public enum Sanitizer {
 public enum QuotaFormatter {
     private static let maxSafeIntervalSeconds: Double = 365.0 * 100.0 * 86_400.0
 
-    private static func safeDeltaSeconds(_ raw: TimeInterval) -> Int? {
+    /// Whole seconds of `raw`, truncated by default; `.up` for countdowns that must never show a sooner time.
+    private static func safeDeltaSeconds(_ raw: TimeInterval, rounding: FloatingPointRoundingRule = .towardZero) -> Int? {
         guard raw.isFinite else { return nil }
         let clamped = min(max(raw, -maxSafeIntervalSeconds), maxSafeIntervalSeconds)
-        return Int(clamped)
+        return Int(clamped.rounded(rounding))
     }
 
     public static func formatCountdown(for state: QuotaResetState, now: Date = Date()) -> String {
@@ -786,7 +863,8 @@ public enum QuotaFormatter {
         guard case let .scheduled(date) = state, Sanitizer.isValidEpoch(date.timeIntervalSince1970),
               let delta = safeDeltaSeconds(date.timeIntervalSince(now)) else { return nil }
         if delta >= 10 * 3_600 && delta < 86_400 {
-            return "\((delta + 3_599) / 3_600)h"
+            // Rounded up from the exact interval: a fraction of a second past the hour still counts (INV-CEIL).
+            return "\(Int((date.timeIntervalSince(now) / 3_600).rounded(.up)))h"
         }
         return formatShortCountdown(for: state, now: now)
     }
@@ -795,9 +873,10 @@ public enum QuotaFormatter {
     /// never looks like it comes back sooner than it does (`1h 12m` → `2h`, `3d 15h` → `4d`, `45m` stays `45m`).
     /// The exact time is in the tooltip. Returns nil when there is no countdown to show.
     public static func formatCompactCountdown(for state: QuotaResetState, now: Date = Date()) -> String? {
+        // Whole seconds rounded up, so a fraction of a second is never dropped from the wait (BL-020, INV-CEIL).
         guard case let .scheduled(date) = state,
               Sanitizer.isValidEpoch(date.timeIntervalSince1970),
-              let delta = safeDeltaSeconds(date.timeIntervalSince(now))
+              let delta = safeDeltaSeconds(date.timeIntervalSince(now), rounding: .up)
         else {
             return nil
         }

@@ -58,6 +58,10 @@ public final class UsageStore {
     private var refreshIntervalObserverID: UInt64?
     private var hasDirtyCache = false
     private var isShutDown = false
+    /// Fetch tasks created and finished so far. Lets the state-machine property tests wait until every fetch has
+    /// landed before checking invariants (BL-020); never read by the app.
+    @ObservationIgnored private(set) var fetchTasksStarted = 0
+    @ObservationIgnored private(set) var fetchTasksSettled = 0
 
     public init(
         providers: [any UsageProvider]? = nil,
@@ -164,12 +168,6 @@ public final class UsageStore {
         !failedProviderIDs.isEmpty
     }
 
-    public var hasPartialFailure: Bool {
-        let enabled = enabledProviderOrder
-        let errorCount = failedProviderIDs.count
-        return errorCount > 0 && errorCount < enabled.count
-    }
-
     public var hasMissingSnapshot: Bool {
         enabledProviderOrder.contains { states[$0]?.snapshot == nil }
     }
@@ -203,31 +201,6 @@ public final class UsageStore {
         return QuotaFormatter.formatRelativeUpdated(oldestUpdatedAt, now: now)
     }
 
-    public var menuBarSummaryText: String {
-        let enabled = enabledProviderOrder
-        if enabled.isEmpty {
-            return "已暂停"
-        }
-        var parts: [String] = []
-        for id in enabled {
-            let st = state(for: id)
-            if let fiveHour = st.snapshot?.fiveHourRemainingPercent {
-                let warn = st.status.error != nil ? "!" : ""
-                parts.append("\(id.menuBarPrefix) \(fiveHour)%\(warn)")
-            } else if st.status.error != nil {
-                parts.append("\(id.menuBarPrefix) !")
-            } else if st.isRefreshing {
-                parts.append("\(id.menuBarPrefix) …")
-            } else if st.snapshot != nil {
-                parts.append("\(id.menuBarPrefix) --")
-            }
-        }
-        if !parts.isEmpty {
-            return parts.joined(separator: " · ")
-        }
-        return isAnyRefreshing ? "…" : "用量"
-    }
-
     public func refreshClockNow() {
         now = clock()
     }
@@ -255,11 +228,6 @@ public final class UsageStore {
             preferences.enabledProviders = []
             reconcileEnabledProviders(newlyEnabledIDs: [], refreshNewlyEnabled: false)
         }
-    }
-
-    /// Re-enables all registered providers and triggers fetches for newly enabled ones.
-    public func enableAllProviders(refreshNewlyEnabled: Bool = true) {
-        setAllProvidersEnabled(true, refreshNewlyEnabled: refreshNewlyEnabled)
     }
 
     private func reconcileEnabledProviders(newlyEnabledIDs: [ProviderID], refreshNewlyEnabled: Bool) {
@@ -341,7 +309,9 @@ public final class UsageStore {
                 )
                 self?.handleProviderFailure(id: id, generation: nextGen, error: wrapped)
             }
+            self?.fetchTasksSettled += 1
         }
+        fetchTasksStarted += 1
         providerTasks[id] = task
     }
 
@@ -473,14 +443,6 @@ public final class UsageStore {
             refreshTimer = nil
         }
         reconcileResetRefreshTimer()
-    }
-
-    public func pauseTimers() {
-        updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
-    }
-
-    public func resumeTimers(refreshIfStale: Bool = true) {
-        updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: refreshIfStale)
     }
 
     public func shutdown() {

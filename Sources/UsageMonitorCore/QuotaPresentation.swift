@@ -53,10 +53,6 @@ public enum QuotaCellStyle: Equatable, Sendable {
         if case let .tier(tier) = self { return tier }
         return nil
     }
-
-    public var isDimmed: Bool {
-        self == .capped || self == .stale
-    }
 }
 
 public extension QuotaWindow {
@@ -130,6 +126,9 @@ public struct MenuBarStripItem: Equatable, Sendable {
 
 @MainActor
 public extension UsageStore {
+    /// 一个服务都没选时横条为空，菜单栏改显示这几个字（ARCH-20-01：文案只在此定义一处）。
+    static let pausedMenuBarText = "已暂停"
+
     /// BL-019：菜单栏横条内容，按已启用服务顺序。停用的服务不出现（与停用即零请求语义一致）。
     var menuBarStripItems: [MenuBarStripItem] {
         let now = self.now
