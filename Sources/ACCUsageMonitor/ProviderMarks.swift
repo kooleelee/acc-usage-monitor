@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import UsageMonitorCore
+import ACCUsageMonitorCore
 
 // MARK: - BL-019: High-Recognition Provider Marks
 //
@@ -121,6 +121,48 @@ struct ProviderMark: View {
     }
 }
 
+// MARK: - BL-021 App Mark
+
+/// 应用标志的菜单栏单色模板版：与应用图标同款的三道同心弧（底部开口、弧长依次变短）+ 中心星光。
+/// 菜单栏在「隐藏菜单栏额度」或未选服务时显示它；模板图会随菜单栏深浅自动变色。
+enum AppMark {
+    static let menuBarImage: NSImage = {
+        let side: CGFloat = 16
+        // `@Sendable`: AppKit may draw the image off the main thread (see `MenuBarStripRenderer.icon`).
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { @Sendable rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            draw(in: rect, context: ctx)
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "ACC 用量监测"
+        return image
+    }()
+
+    /// 以 16pt 画布为基准的几何（坐标原点在左下）。
+    static func draw(in rect: CGRect, context ctx: CGContext) {
+        let k = rect.width / 16
+        let center = CGPoint(x: rect.midX, y: rect.minY + 6.1 * k)
+        let start: CGFloat = 210 * .pi / 180
+        let sweep: CGFloat = 240 * .pi / 180
+        ctx.setStrokeColor(NSColor.black.cgColor)
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.setLineWidth(1.4 * k)
+        ctx.setLineCap(.round)
+        for (radius, fraction) in [(7.0, 0.86), (4.8, 0.68), (2.6, 0.50)] as [(CGFloat, CGFloat)] {
+            ctx.addArc(center: center, radius: radius * k, startAngle: start, endAngle: start - sweep * fraction, clockwise: true)
+            ctx.strokePath()
+        }
+        let r = 1.25 * k, q = r * 0.12
+        ctx.move(to: CGPoint(x: center.x, y: center.y + r))
+        ctx.addQuadCurve(to: CGPoint(x: center.x + r, y: center.y), control: CGPoint(x: center.x + q, y: center.y + q))
+        ctx.addQuadCurve(to: CGPoint(x: center.x, y: center.y - r), control: CGPoint(x: center.x + q, y: center.y - q))
+        ctx.addQuadCurve(to: CGPoint(x: center.x - r, y: center.y), control: CGPoint(x: center.x - q, y: center.y - q))
+        ctx.addQuadCurve(to: CGPoint(x: center.x, y: center.y + r), control: CGPoint(x: center.x - q, y: center.y + q))
+        ctx.fillPath()
+    }
+}
+
 // MARK: - Menu Bar Strip Rendering
 
 /// 菜单栏横条：`图标 5小时/每周`，数字按五档变色。颜色全部是动态色，菜单栏深浅变化时绘制时自动取对应值。
@@ -130,13 +172,13 @@ enum MenuBarStripRenderer {
     static let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
     private static let iconSide: CGFloat = 13
 
-    static let amber = NSColor(name: "UsageMonitor.menuBarAmber") { appearance in
+    static let amber = NSColor(name: "ACCUsageMonitor.menuBarAmber") { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(srgbRed: 0.99, green: 0.83, blue: 0.30, alpha: 1)
             : NSColor(srgbRed: 0.71, green: 0.33, blue: 0.04, alpha: 1)
     }
 
-    static let red = NSColor(name: "UsageMonitor.menuBarRed") { appearance in
+    static let red = NSColor(name: "ACCUsageMonitor.menuBarRed") { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor(srgbRed: 1.0, green: 0.50, blue: 0.48, alpha: 1)
             : NSColor(srgbRed: 0.86, green: 0.15, blue: 0.15, alpha: 1)

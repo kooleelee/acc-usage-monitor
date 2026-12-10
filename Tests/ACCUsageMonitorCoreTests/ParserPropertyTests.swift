@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import UsageMonitorCore
+@testable import ACCUsageMonitorCore
 
 // BL-020: historical parser bugs of the three providers rewritten as properties over generated CLI output.
 

@@ -99,7 +99,7 @@ NEXT_BUILD="$(( $(git -C "$ROOT_DIR" rev-list --count HEAD) + 1 ))"
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] 将更新 VERSION=$NEW_VERSION，CFBundleVersion=$NEXT_BUILD"
     echo "[dry-run] 将执行 ./scripts/build_app.sh 并创建提交与 Tag $TAG_NAME"
-    echo "[dry-run] 将生成分发压缩包 dist/UsageMonitor-${TAG_NAME}-macOS-arm64.zip"
+    echo "[dry-run] 将生成分发压缩包 dist/ACCUsageMonitor-${TAG_NAME}-macOS-arm64.zip"
     exit 0
 fi
 
@@ -112,9 +112,9 @@ TMPDIR=/tmp UM_BUILD_NUMBER="$NEXT_BUILD" UM_BUILD_LABEL="$TAG_NAME" "$ROOT_DIR/
 
 # BL-007: zip for sharing (ASCII name survives GitHub Releases and chat apps; ditto keeps the signature intact).
 # Built before the commit and tag, so a packaging failure never leaves a half-finished release behind.
-ZIP_PATH="$ROOT_DIR/dist/UsageMonitor-${TAG_NAME}-macOS-arm64.zip"
+ZIP_PATH="$ROOT_DIR/dist/ACCUsageMonitor-${TAG_NAME}-macOS-arm64.zip"
 rm -f "$ZIP_PATH"
-ditto -c -k --sequesterRsrc --keepParent "$ROOT_DIR/dist/AI用量监测.app" "$ZIP_PATH"
+ditto -c -k --sequesterRsrc --keepParent "$ROOT_DIR/dist/ACC用量监测.app" "$ZIP_PATH"
 ZIP_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
 
 echo "==> 提交发布版本号并打 Tag $TAG_NAME..."
@@ -123,7 +123,7 @@ git -C "$ROOT_DIR" commit -m "chore(release): v${NEW_VERSION}"
 git -C "$ROOT_DIR" tag -a "$TAG_NAME" -m "Release ${TAG_NAME}"
 
 echo "==> 发布完成：$TAG_NAME (Build $NEXT_BUILD)"
-echo "    产物路径：$ROOT_DIR/dist/AI用量监测.app"
+echo "    产物路径：$ROOT_DIR/dist/ACC用量监测.app"
 echo "    分发压缩包：$ZIP_PATH"
 echo "    SHA-256：$ZIP_SHA256"
 echo "    如需推送远端：git push origin main --follow-tags"

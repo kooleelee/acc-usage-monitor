@@ -1,5 +1,5 @@
 import Foundation
-import UsageMonitorCore
+import ACCUsageMonitorCore
 
 /// Headless CLI verification entry (`--probe`) with sanitized terminal output
 /// and accurate non-zero exit code when any provider fails (F-20).

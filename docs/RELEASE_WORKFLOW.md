@@ -49,7 +49,7 @@ git checkout -b feat/<feature-name>
 - 编码完成后运行打包脚本（自动执行全部 Swift Testing 单元测试 + Release 构建 + 代码签名校验）：
 ```bash
 TMPDIR=/tmp ./scripts/build_app.sh
-./dist/AI用量监测.app/Contents/MacOS/UsageMonitor --probe
+./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
 ```
 - 在 [`CHANGELOG.md`](../CHANGELOG.md) 的 `## [Unreleased]` 下实时记录本次改动（新增 / 变更 / 修复）。
 
@@ -94,6 +94,6 @@ git push origin main --follow-tags
   ```bash
   git checkout v1.1.0
   TMPDIR=/tmp ./scripts/build_app.sh
-  open dist/AI用量监测.app
+  open dist/ACC用量监测.app
   ```
 - 回滚验证完成后切回主干：`git checkout main`

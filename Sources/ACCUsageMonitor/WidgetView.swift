@@ -1,6 +1,6 @@
 import SwiftUI
 import AppKit
-import UsageMonitorCore
+import ACCUsageMonitorCore
 
 // MARK: - Native macOS Glass Material Backdrop
 

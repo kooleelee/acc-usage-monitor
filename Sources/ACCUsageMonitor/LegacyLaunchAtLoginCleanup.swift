@@ -3,7 +3,7 @@ import Darwin
 import Security
 import ServiceManagement
 import os
-import UsageMonitorCore
+import ACCUsageMonitorCore
 
 /// F-03: v1.1.0 offered "开机自启" (SMAppService for team-signed builds, a `~/Library/LaunchAgents/<bundleID>.plist`
 /// with `RunAtLoad` for ad-hoc builds). The option was removed in v1.2.0, so users who enabled it could no longer
@@ -13,14 +13,15 @@ import UsageMonitorCore
 /// override); only unlinks via a pinned `O_DIRECTORY | O_NOFOLLOW` dir fd after verifying owner, type, size
 /// and that the plist's `Label` is ours; keeps compatibility with the standard 0755 LaunchAgents dir.
 enum LegacyLaunchAtLoginCleanup {
-    private static let doneKey = "usageMonitor.legacyLaunchAtLoginCleaned"
+    private static let doneKey = AppPreferences.Keys.legacyLaunchAtLoginCleaned
     private static let maxPlistBytes: Int64 = 16_384
     private static let logger = Logger(subsystem: Sanitizer.validatedBundleIdentifier(), category: "LaunchAtLoginCleanup")
 
     static func runOnce() {
         guard !UserDefaults.standard.bool(forKey: doneKey) else { return }
         DispatchQueue.global(qos: .utility).async {
-            let label = Sanitizer.validatedBundleIdentifier()
+            // v1.1.0 registered the LaunchAgent under the pre-rename app ID (BL-021).
+            let label = AppIdentity.legacyBundleIdentifier
             if hasTeamCodeSignature, SMAppService.mainApp.status == .enabled {
                 do {
                     try SMAppService.mainApp.unregister()
@@ -88,7 +89,7 @@ enum LegacyLaunchAtLoginCleanup {
                (plist["Label"] as? String) == label,
                let args = plist["ProgramArguments"] as? [String],
                args.count == 1,
-               args[0].hasSuffix("/Contents/MacOS/UsageMonitor") {
+               args[0].hasSuffix("/Contents/MacOS/ACCUsageMonitor") {
                 isOurs = true
             }
         }

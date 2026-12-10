@@ -1,14 +1,16 @@
-# AI 用量监测 — Mac 桌面小组件
+<p align="center"><img src="docs/images/app-icon.png" width="128" alt="ACC 用量监测应用图标"></p>
+
+# ACC 用量监测 — Mac 桌面小组件
 
 简体中文 | [English](README.en.md)
 
-一款轻量级原生 SwiftUI + AppKit macOS 桌面小组件，实时监测 **Codex**、**Claude Code** 与 **Antigravity** 的剩余额度与重置倒计时。
+一款轻量级原生 SwiftUI + AppKit macOS 桌面小组件，实时监测 **Codex**、**Claude Code** 与 **Antigravity** 的剩余额度与重置倒计时。名字里的 **ACC** 就是这三家的首字母（**A**ntigravity · **C**laude Code · **C**odex）。
 
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-overview-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-overview-light.png">
-  <img src="docs/images/widget-overview-light.png" width="654" alt="AI 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
+  <img src="docs/images/widget-overview-light.png" width="654" alt="ACC 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
 </picture>
 </p>
 
@@ -44,10 +46,10 @@
 
 ### 安装步骤
 
-1. 在 [Releases 页面](https://github.com/kooleelee/ai-usage-monitor/releases/latest) 下载 `UsageMonitor-vX.Y.Z-macOS-arm64.zip`，双击解压，把「AI用量监测」拖进「应用程序」文件夹。
+1. 在 [Releases 页面](https://github.com/kooleelee/acc-usage-monitor/releases/latest) 下载 `ACCUsageMonitor-vX.Y.Z-macOS-arm64.zip`，双击解压，把「ACC用量监测」拖进「应用程序」文件夹。
 2. **第一次打开**：本应用没有付费的 Apple 开发者签名，双击后系统会提示无法打开或无法验证（不同系统版本措辞不同），这是正常的：
    1. 在提示框点「完成」（macOS 14 上是「取消」），**不要**点「移到废纸篓」；
-   2. 打开「系统设置 → 隐私与安全性」，在页面下方找到关于「AI用量监测」已被阻止的提示，点「仍要打开」；再次弹出确认时继续点「仍要打开」，按提示输入开机密码；
+   2. 打开「系统设置 → 隐私与安全性」，在页面下方找到关于「ACC用量监测」已被阻止的提示，点「仍要打开」；再次弹出确认时继续点「仍要打开」，按提示输入开机密码；
    3. 之后再打开就不会再提示了。
 3. 打开后桌面右上角会出现小组件，菜单栏会显示各服务的图标和「5小时/每周」剩余额度。
 4. **菜单在哪**：点菜单栏上的额度横条、右键点小组件，或把鼠标移到小组件上、点右上角出现的「···」，都能打开同一套菜单（立即刷新、监控服务、卡片样式、窗口层级、自动刷新频率、退出等）。
@@ -57,15 +59,15 @@
 ```bash
 chmod +x scripts/build_app.sh scripts/release.sh
 TMPDIR=/tmp ./scripts/build_app.sh
-open dist/AI用量监测.app
+open dist/ACC用量监测.app
 ```
 
-也可以将生成的 `dist/AI用量监测.app` 拖入 `/Applications` 目录直接运行。
+也可以将生成的 `dist/ACC用量监测.app` 拖入 `/Applications` 目录直接运行。
 
 ## 命令行自检数据源
 
 ```bash
-./dist/AI用量监测.app/Contents/MacOS/UsageMonitor --probe
+./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
 ```
 
 全部已启用数据源正常时返回退出码 `0`，任一失败返回 `1` 并打印脱敏诊断详情。

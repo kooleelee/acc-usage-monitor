@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import CoreGraphics
 import Darwin
-import UsageMonitorCore
+import ACCUsageMonitorCore
 
 private let appBundleID = Sanitizer.validatedBundleIdentifier()
 private let revealNotificationName = Notification.Name("\(appBundleID).revealWidget")
@@ -98,11 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusMenuHeaderItem: NSMenuItem?
     private var statusMenuRefreshItem: NSMenuItem?
     private var statusMenuInfoItems: [NSMenuItem] = []
-    private let statusBarIcon: NSImage? = {
-        let img = NSImage(systemSymbolName: "gauge.with.dots.needle.67percent", accessibilityDescription: "AI 用量监测")
-        img?.isTemplate = true
-        return img
-    }()
+    /// BL-021: the app's own mark (same three arcs + spark as the app icon) instead of a generic system gauge.
+    private let statusBarIcon: NSImage? = AppMark.menuBarImage
     private let statusBarFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
     private var lastStatusBarKey: String?
     private var systemObservers: [NSObjectProtocol] = []
@@ -135,6 +132,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         NSApp.setActivationPolicy(.accessory)
+        // BL-021: bring settings over from the pre-rename app ID before anything reads them.
+        AppPreferences.migrateLegacyPreferences(
+            legacyValues: UserDefaults.standard.persistentDomain(forName: AppIdentity.legacyBundleIdentifier)
+        )
         LegacyLaunchAtLoginCleanup.runOnce()
 
         preferences = AppPreferences(defaultEnabledProviders: { AppPreferences.installedProvidersDefault() })
@@ -520,7 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 菜单栏悬停说明：每个服务一行，写全服务名与两个额度（横条里只有图标和数字）。
     private var statusItemTooltip: String {
         let enabled = store.enabledProviderOrder
-        guard !enabled.isEmpty else { return "AI 用量监测：未选择监控服务" }
+        guard !enabled.isEmpty else { return "ACC 用量监测：未选择监控服务" }
         let lines = enabled.map { id -> String in
             let st = store.state(for: id)
             guard let group = st.snapshot?.groups.first(where: { !$0.windows.isEmpty }) else {
@@ -530,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let parts = group.windows.prefix(2).map { "\($0.shortLabel) \($0.remainingPercent)%" }.joined(separator: " · ")
             return "\(id.displayName)  \(parts)" + (st.status.error != nil ? "（刷新失败，旧数据）" : "")
         }
-        return (["AI 用量监测 · \(store.headerStatusText)"] + lines).joined(separator: "\n")
+        return (["ACC 用量监测 · \(store.headerStatusText)"] + lines).joined(separator: "\n")
     }
 
     private func syncRefreshSpinState() {
@@ -616,7 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateOpenStatusMenuIfNeeded() {
         guard isStatusMenuOpen, let menu = statusMenu else { return }
         store.refreshClockNow()
-        statusMenuHeaderItem?.title = "AI 用量监测 · \(store.headerStatusText)"
+        statusMenuHeaderItem?.title = "ACC 用量监测 · \(store.headerStatusText)"
         if let refreshItem = statusMenuRefreshItem,
            case let .item(title, _, isEnabled, _) = AppMenuModel.refreshEntry(store: store) {
             refreshItem.title = title
@@ -652,7 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.removeAllItems()
 
-        let header = NSMenuItem(title: "AI 用量监测 · \(store.headerStatusText)", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: "ACC 用量监测 · \(store.headerStatusText)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         statusMenuHeaderItem = header

@@ -23,30 +23,30 @@
 
 | 模块 / 文件 | 职责 |
 |---|---|
-| `Sources/UsageMonitorCore/Models.swift` | 领域模型（`ProviderID`/`QuotaWindow`/`ProviderError`）、`Sanitizer` 全规则簇脱敏、`QuotaFormatter` |
-| `Sources/UsageMonitorCore/AppPreferences.swift` | `UserDefaults` 持久化偏好（窗口层级/刷新周期/`enabledProviders`/菜单栏开关/窗口顶锚点、多播观察者） |
-| `Sources/UsageMonitorCore/CLIEnvironment.swift` | 环境变量白名单、分阶段懒搜索 CLI、原始 `..` 拒绝与词法+规范化路径信任链 |
-| `Sources/UsageMonitorCore/ProcessRunner.swift` | 单线程 `Darwin.poll()` 子进程执行器与 `ProcessTerminationGuard` 生命周期收割 |
-| `Sources/UsageMonitorCore/CodexProvider.swift` | Codex 数据源（`codex app-server --stdio` JSON-RPC `account/rateLimits/read`） |
-| `Sources/UsageMonitorCore/ClaudeCodeProvider.swift` | Claude Code 数据源（官方命令行本地命令 `claude -p "/usage"` 隔离运行 + 文本解析、`claude auth status --json` 取套餐；单飞共享、取消不终止进程、模型调用防护暂停；不读凭证、不访问钥匙串） |
-| `Sources/UsageMonitorCore/AntigravityProvider.swift` | Antigravity 数据源（`agy usage --json` 解析 + glog 根因提取） |
-| `Sources/UsageMonitorCore/UsageCacheStore.swift` | 目录 fd 钉扎（`0700`/`0600`）、Schema 版本化、512KB 上限本地缓存 |
-| `Sources/UsageMonitorCore/UsageStore.swift` | `@MainActor @Observable` 状态编排、生成号防乱序、自适应 `clockTimer`、`refreshTimer`、OSLog `.private` 日志 |
-| `Sources/UsageMonitorCore/AppMenuModel.swift` | 菜单栏与小组件**共用的菜单清单**（条目、顺序、文案、勾选与可用状态只在此定义一次，`F-11`） |
-| `Sources/UsageMonitorCore/ProviderRegistry.swift` | 内置数据源唯一登记处（应用与 `--probe` 共用同一份服务列表与顺序，`V-08`） |
-| `Sources/UsageMonitorCore/WindowGeometry.swift` | 纯函数多屏可见区域夹取与右上角默认停靠计算 |
-| `Sources/UsageMonitor/main.swift` | `SingleInstanceGuard`（`O_EXLOCK|O_CLOEXEC`）、`AppDelegate`、四态休眠/锁屏/唤醒重试、菜单栏项 |
-| `Sources/UsageMonitor/DesktopWindow.swift` | `DesktopWidgetWindow`（borderless 非激活面板、5pt 显式拖拽、右缘贴靠锚点守卫）与 `WidgetUIState` |
-| `Sources/UsageMonitor/WidgetView.swift` | C1 macOS Liquid Glass 标准 / 极简卡片（**严禁 `@State`**、零 `GeometryReader`，固定列宽见 `CardMetrics`） |
-| `Sources/UsageMonitor/ProviderMarks.swift` | 三家自绘矢量图标（小组件 SwiftUI 形状 + 菜单栏横条 `MenuBarStripRenderer`） |
-| `Sources/UsageMonitorCore/QuotaPresentation.swift` | 五档颜色 `QuotaTier`、格子样式（被卡住 / 旧数据）、卡片样式与菜单栏横条数据（`BL-019`，有单测） |
-| `Sources/UsageMonitor/ProbeCommand.swift` | 命令行 `--probe` 自检入口（遵循已启用服务配置并输出脱敏诊断） |
-| `Sources/UsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
-| `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用） |
-| `Tests/UsageMonitorCoreTests/UsageMonitorCoreTests.swift` | 全量 Swift Testing 单元测试套件（95 项，含真实子进程、脱敏、BL-001/003/004/010/012/015 与全量审计 F-02～F-05 回归） |
+| `Sources/ACCUsageMonitorCore/Models.swift` | 领域模型（`ProviderID`/`QuotaWindow`/`ProviderError`）、`Sanitizer` 全规则簇脱敏、`QuotaFormatter` |
+| `Sources/ACCUsageMonitorCore/AppPreferences.swift` | `UserDefaults` 持久化偏好（窗口层级/刷新周期/`enabledProviders`/菜单栏开关/窗口顶锚点、多播观察者） |
+| `Sources/ACCUsageMonitorCore/CLIEnvironment.swift` | 环境变量白名单、分阶段懒搜索 CLI、原始 `..` 拒绝与词法+规范化路径信任链 |
+| `Sources/ACCUsageMonitorCore/ProcessRunner.swift` | 单线程 `Darwin.poll()` 子进程执行器与 `ProcessTerminationGuard` 生命周期收割 |
+| `Sources/ACCUsageMonitorCore/CodexProvider.swift` | Codex 数据源（`codex app-server --stdio` JSON-RPC `account/rateLimits/read`） |
+| `Sources/ACCUsageMonitorCore/ClaudeCodeProvider.swift` | Claude Code 数据源（官方命令行本地命令 `claude -p "/usage"` 隔离运行 + 文本解析、`claude auth status --json` 取套餐；单飞共享、取消不终止进程、模型调用防护暂停；不读凭证、不访问钥匙串） |
+| `Sources/ACCUsageMonitorCore/AntigravityProvider.swift` | Antigravity 数据源（`agy usage --json` 解析 + glog 根因提取） |
+| `Sources/ACCUsageMonitorCore/UsageCacheStore.swift` | 目录 fd 钉扎（`0700`/`0600`）、Schema 版本化、512KB 上限本地缓存 |
+| `Sources/ACCUsageMonitorCore/UsageStore.swift` | `@MainActor @Observable` 状态编排、生成号防乱序、自适应 `clockTimer`、`refreshTimer`、OSLog `.private` 日志 |
+| `Sources/ACCUsageMonitorCore/AppMenuModel.swift` | 菜单栏与小组件**共用的菜单清单**（条目、顺序、文案、勾选与可用状态只在此定义一次，`F-11`） |
+| `Sources/ACCUsageMonitorCore/ProviderRegistry.swift` | 内置数据源唯一登记处（应用与 `--probe` 共用同一份服务列表与顺序，`V-08`） |
+| `Sources/ACCUsageMonitorCore/WindowGeometry.swift` | 纯函数多屏可见区域夹取与右上角默认停靠计算 |
+| `Sources/ACCUsageMonitor/main.swift` | `SingleInstanceGuard`（`O_EXLOCK|O_CLOEXEC`）、`AppDelegate`、四态休眠/锁屏/唤醒重试、菜单栏项 |
+| `Sources/ACCUsageMonitor/DesktopWindow.swift` | `DesktopWidgetWindow`（borderless 非激活面板、5pt 显式拖拽、右缘贴靠锚点守卫）与 `WidgetUIState` |
+| `Sources/ACCUsageMonitor/WidgetView.swift` | C1 macOS Liquid Glass 标准 / 极简卡片（**严禁 `@State`**、零 `GeometryReader`，固定列宽见 `CardMetrics`） |
+| `Sources/ACCUsageMonitor/ProviderMarks.swift` | 三家自绘矢量图标（小组件 SwiftUI 形状 + 菜单栏横条 `MenuBarStripRenderer`） |
+| `Sources/ACCUsageMonitorCore/QuotaPresentation.swift` | 五档颜色 `QuotaTier`、格子样式（被卡住 / 旧数据）、卡片样式与菜单栏横条数据（`BL-019`，有单测） |
+| `Sources/ACCUsageMonitor/ProbeCommand.swift` | 命令行 `--probe` 自检入口（遵循已启用服务配置并输出脱敏诊断） |
+| `Sources/ACCUsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
+| `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用；先画 `.iconset` 再交给系统 `iconutil` 封装。改图标后用 `--png docs/images/app-icon.png 256` 同步说明书顶部图标） |
+| `Tests/ACCUsageMonitorCoreTests/ACCUsageMonitorCoreTests.swift` | 全量 Swift Testing 单元测试套件（95 项，含真实子进程、脱敏、BL-001/003/004/010/012/015 与全量审计 F-02～F-05 回归） |
 
 ### 已确认的产品与 UI 设计约束（迭代时严禁回退）
-- **C1 macOS Liquid Glass 卡片（`BL-019` 改版）**：外观直接跟随 macOS 系统明暗；菜单「卡片样式」可选「标准 / 极简」（偏好键 `usageMonitor.cardStyle`，不复用旧 `displayMode`）。
+- **C1 macOS Liquid Glass 卡片（`BL-019` 改版）**：外观直接跟随 macOS 系统明暗；菜单「卡片样式」可选「标准 / 极简」（偏好键 `accUsageMonitor.cardStyle`，不复用旧 `displayMode`）。
   - **标准卡片**：表头只有 `5小时 | 每周` 两个列标题（上沿留白 14pt、距格子 9pt，不得再压紧）；每行 = 图标 + `Codex`/`Claude`/`Agy` + 两格；格内大号百分比 + **极简英文倒计时**（`4h 34m` / `3d 6h` / `Now`，满额不显示倒计时也不显示 `Full`）+ 3pt 底部进度线；Claude 的 Sonnet/Opus 等附加周额度按两格一行排在下方并带短名。核心百分比 `.fixedSize(horizontal: true, vertical: false).layoutPriority(2)`。
   - **极简卡片**：竖排，每行只有图标 + 两个数字 + 2pt 细线，偏低/告急数字垫黄/红底，用完显示沙漏 + `2h`/`45m`/`3d`（向上取整，恢复时间只会多报不会少报）。
   - **五档颜色只看剩余百分比，严禁加回“预计用完时间/节奏”预测**（用户明确否决：用量不均匀无法准确预测，`BL-017` 已取消）：≥50% 不上色；<50% 只把数字与进度线变黄；<30% 整格黄；<10% 整格红；0% 红色沙漏 + 多久恢复。同服务**主「每周」窗口**（组内第一个非 5 小时窗口）<10% 时，5 小时格变淡（“被卡住”，分模型周额度不参与）；刷新失败显示旧数据时整格灰色虚线框。
@@ -71,7 +71,7 @@
 
 ### Step 1：开工前自动切分支（Git 隔离保护）
 收到用户的**新功能需求**、**样式改版**、**性能优化**或**缺陷修复**时：
-1. 先查看当前分支与工作区（在项目根目录 `用量监测` 下执行）：
+1. 先查看当前分支与工作区（在项目根目录 `ACC用量监测` 下执行）：
    ```bash
    git status --short --branch
    ```
@@ -95,13 +95,13 @@
    - 必须保证：全部 Swift Testing 用例 100% 通过、Debug/Release 零新增 Swift 编译告警、`codesign --verify --strict --verbose=2` 返回 `valid on disk`。
 2. **实机数据源探活**（需要网络，单独提权执行）：
    ```bash
-   ./dist/AI用量监测.app/Contents/MacOS/UsageMonitor --probe
+   ./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
    ```
    - 验证退出码为 `0` 且各已启用服务返回真实数据。
 3. **重启桌面小组件并检查崩溃日志**（单独提权执行）：
    ```bash
-   pkill -x UsageMonitor 2>/dev/null || true; sleep 0.4; open ./dist/AI用量监测.app; sleep 1.2; pgrep -fl UsageMonitor
-   ls -lt ~/Library/Logs/DiagnosticReports/ | grep -i UsageMonitor | head -n 5 || true
+   pkill -x ACCUsageMonitor 2>/dev/null || true; sleep 0.4; open ./dist/ACC用量监测.app; sleep 1.2; pgrep -fl ACCUsageMonitor
+   ls -lt ~/Library/Logs/DiagnosticReports/ | grep -i ACCUsageMonitor | head -n 5 || true
    ```
 4. **同步更新记录并提交分支**：
    - 将本次面向用户的变更简要写入 `CHANGELOG.md` 的 `## [Unreleased]` 区块；
@@ -118,7 +118,7 @@
 > **跨工具执行说明**：
 > - **Antigravity**：使用原生 `swarm` 工具 + `swarm_pane` 技能（用户发送 `/swarm 全量审计` / `/swarm 增量复审`）。
 > - **Claude Code / Codex**：无 `/swarm` 命令，用户直接发送 `全量审计` / `增量复审`；使用各自原生并行只读 Subagent/Agent 工具执行同等角色分工（若环境未开启子代理，则按角色分步独立完成审查与实测核验）。
-> - **权限与沙箱提示**：`TMPDIR=/tmp ./scripts/build_app.sh` 可完全在沙箱内离线运行；仅 `--probe`（联网）与 `pkill`/`open dist/AI用量监测.app`（重启桌面程序）需要宿主机/网络权限。
+> - **权限与沙箱提示**：`TMPDIR=/tmp ./scripts/build_app.sh` 可完全在沙箱内离线运行；仅 `--probe`（联网）与 `pkill`/`open dist/ACC用量监测.app`（重启桌面程序）需要宿主机/网络权限。
 
 ### 1. 口令一：`/swarm 全量审计` 或 `全量审计`（阶段一）
 1. 立即读取 `docs/SWARM_AUDIT_PROMPT.md` 第一节与 `CHANGELOG.md` 的 `Known-Deferred` 清单。
@@ -166,16 +166,16 @@
    ./scripts/release.sh <patch|minor|major>
    ```
    （脚本会自动更新 `VERSION` 与 `Resources/Info.plist`、运行全量单测 + Release 构建 + 代码签名校验、创建 `chore(release): vX.Y.Z` 提交与带注释 Tag `vX.Y.Z`。）
-4. 重启最新版 `dist/AI用量监测.app`，运行 `--probe` 与 `pgrep -fl UsageMonitor` 确认新版本正常运行。
+4. 重启最新版 `dist/ACC用量监测.app`，运行 `--probe` 与 `pgrep -fl ACCUsageMonitor` 确认新版本正常运行。
 5. （可选）已合并的本地旧功能分支可删除 `git branch -d <branch-name>` 保持整洁。**严禁在未获用户明确要求时执行 `git push`。**
-6. **同步到公开仓库（仅当用户明确说“发布到 GitHub”/“同步到 GitHub”时）**：公开仓库 [kooleelee/ai-usage-monitor](https://github.com/kooleelee/ai-usage-monitor) 只包含「当前代码快照」提交，**绝不能**把本地仓库加为它的远端、推送本地 `main` 或旧标签（`v1.1.0`、`v1.2.0` 的历史含已删除的读取 Claude 凭证代码，见 `BL-009`）。做法：
+6. **同步到公开仓库（仅当用户明确说“发布到 GitHub”/“同步到 GitHub”时）**：公开仓库 [kooleelee/acc-usage-monitor](https://github.com/kooleelee/acc-usage-monitor) 只包含「当前代码快照」提交，**绝不能**把本地仓库加为它的远端、推送本地 `main` 或旧标签（`v1.1.0`、`v1.2.0` 的历史含已删除的读取 Claude 凭证代码，见 `BL-009`）。做法：
    ```bash
    # 在会话临时目录里操作；gh 已登录 kooleelee（/opt/homebrew/bin/gh）
-   gh repo clone kooleelee/ai-usage-monitor <tmp>/public && cd <tmp>/public
+   gh repo clone kooleelee/acc-usage-monitor <tmp>/public && cd <tmp>/public
    git rm -rq . && git -C <本仓库> archive vX.Y.Z | tar -x -C .
    git add -A && git -c user.name=koolee -c user.email=32923434+kooleelee@users.noreply.github.com commit -m "release: vX.Y.Z"
    git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin main vX.Y.Z
-   gh release create vX.Y.Z <本仓库>/dist/UsageMonitor-vX.Y.Z-macOS-arm64.zip --repo kooleelee/ai-usage-monitor --title vX.Y.Z --notes-file <该版本 CHANGELOG 段落>
+   gh release create vX.Y.Z <本仓库>/dist/ACCUsageMonitor-vX.Y.Z-macOS-arm64.zip --repo kooleelee/acc-usage-monitor --title vX.Y.Z --notes-file <该版本 CHANGELOG 段落>
    ```
    推送前先扫描快照：不得含密钥、真实邮箱或本机路径（`/Users/<真实用户名>`）。提交作者只用 GitHub 的 noreply 邮箱。
 
@@ -190,7 +190,7 @@
      ```bash
      git checkout <target-tag>
      TMPDIR=/tmp ./scripts/build_app.sh --skip-tests
-     # 重启 dist/AI用量监测.app 并确认运行后，切回原分支
+     # 重启 dist/ACC用量监测.app 并确认运行后，切回原分支
      git checkout main
      ```
    - **彻底撤销 `main` 上某次问题提交**：优先用 `git revert <commit>`（保留可追溯历史，不重写公开历史）。

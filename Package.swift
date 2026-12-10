@@ -2,28 +2,28 @@
 import PackageDescription
 
 let package = Package(
-    name: "UsageMonitor",
+    name: "ACCUsageMonitor",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .library(name: "UsageMonitorCore", targets: ["UsageMonitorCore"]),
-        .executable(name: "UsageMonitor", targets: ["UsageMonitor"])
+        .library(name: "ACCUsageMonitorCore", targets: ["ACCUsageMonitorCore"]),
+        .executable(name: "ACCUsageMonitor", targets: ["ACCUsageMonitor"])
     ],
     targets: [
         .target(
-            name: "UsageMonitorCore",
-            path: "Sources/UsageMonitorCore"
+            name: "ACCUsageMonitorCore",
+            path: "Sources/ACCUsageMonitorCore"
         ),
         .executableTarget(
-            name: "UsageMonitor",
-            dependencies: ["UsageMonitorCore"],
-            path: "Sources/UsageMonitor"
+            name: "ACCUsageMonitor",
+            dependencies: ["ACCUsageMonitorCore"],
+            path: "Sources/ACCUsageMonitor"
         ),
         .testTarget(
-            name: "UsageMonitorCoreTests",
-            dependencies: ["UsageMonitorCore"],
-            path: "Tests/UsageMonitorCoreTests"
+            name: "ACCUsageMonitorCoreTests",
+            dependencies: ["ACCUsageMonitorCore"],
+            path: "Tests/ACCUsageMonitorCoreTests"
         )
     ]
 )

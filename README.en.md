@@ -1,8 +1,10 @@
-# AI Usage Monitor — a macOS desktop widget
+<p align="center"><img src="docs/images/app-icon.png" width="128" alt="ACC Usage Monitor app icon"></p>
+
+# ACC Usage Monitor — a macOS desktop widget
 
 [简体中文](README.md) | English
 
-A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining quota and reset countdowns of **Codex**, **Claude Code** and **Antigravity**, both on the desktop and in the menu bar.
+A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining quota and reset countdowns of **Codex**, **Claude Code** and **Antigravity**, both on the desktop and in the menu bar. **ACC** stands for the three services it watches: **A**ntigravity · **C**laude Code · **C**odex.
 
 > The app's interface is currently in **Simplified Chinese** only.
 
@@ -10,7 +12,7 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-overview-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-overview-light.png">
-  <img src="docs/images/widget-overview-light.png" width="654" alt="AI Usage Monitor screenshot: standard card, mini card and menu bar strip">
+  <img src="docs/images/widget-overview-light.png" width="654" alt="ACC Usage Monitor screenshot: standard card, mini card and menu bar strip">
 </picture>
 </p>
 
@@ -49,10 +51,10 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 
 ### Install
 
-1. Download `UsageMonitor-vX.Y.Z-macOS-arm64.zip` from the [Releases page](https://github.com/kooleelee/ai-usage-monitor/releases/latest), unzip it, and drag 「AI用量监测」 into Applications.
+1. Download `ACCUsageMonitor-vX.Y.Z-macOS-arm64.zip` from the [Releases page](https://github.com/kooleelee/acc-usage-monitor/releases/latest), unzip it, and drag 「ACC用量监测」 into Applications.
 2. **First open.** The app has no paid Apple Developer ID signature, so macOS says it can't be opened or verified. This is expected:
    1. Click **Done** (on macOS 14, **Cancel**). Do **not** click Move to Trash.
-   2. Open System Settings → Privacy & Security. Near the bottom you'll see that 「AI用量监测」 was blocked; click **Open Anyway**. When asked again, click **Open Anyway** and enter your login password.
+   2. Open System Settings → Privacy & Security. Near the bottom you'll see that 「ACC用量监测」 was blocked; click **Open Anyway**. When asked again, click **Open Anyway** and enter your login password.
    3. After that it opens normally.
 3. The widget appears at the top right of the desktop, and the menu bar shows each service's icon with its 5-hour/weekly quota.
 
@@ -78,13 +80,13 @@ The project builds with the Command Line Tools alone; Xcode is not needed.
 
 ```bash
 TMPDIR=/tmp ./scripts/build_app.sh   # unit tests (Swift Testing) + release build + code-signature check
-open dist/AI用量监测.app
+open dist/ACC用量监测.app
 ```
 
 Check every enabled data source from the command line:
 
 ```bash
-./dist/AI用量监测.app/Contents/MacOS/UsageMonitor --probe
+./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
 ```
 
 It exits with `0` when every enabled source works, and `1` with redacted diagnostics otherwise.

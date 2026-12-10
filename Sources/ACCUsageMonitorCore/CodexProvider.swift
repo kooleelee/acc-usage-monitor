@@ -220,7 +220,7 @@ public struct CodexProvider: UsageProvider, Sendable {
             JSONRPCInitializeRequest(
                 id: 1,
                 params: .init(
-                    clientInfo: .init(name: "usage-monitor-widget", version: clientVersion),
+                    clientInfo: .init(name: "acc-usage-monitor", version: clientVersion),
                     capabilities: .init()
                 )
             )

@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 import Testing
-@testable import UsageMonitorCore
+@testable import ACCUsageMonitorCore
 
 // BL-020: state machines and settings — model-based random operation sequences checked against a small reference
 // model after every step, plus finite-domain proofs for the shared menu and preferences.
@@ -634,7 +634,7 @@ struct StatePropertyTests {
 
     @Test("R2-11 / INV-CACHE-3: whatever is saved to the on-disk cache loads back identical, through the 0700 folder and 0600 file")
     func diskCacheRoundTrip() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("usagemonitor-prop-\(UUID().uuidString)", isDirectory: true)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("accusagemonitor-prop-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = UsageCacheStore(directory: dir)
         forAll(

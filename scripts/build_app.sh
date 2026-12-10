@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-APP_NAME="AI用量监测.app"
+APP_NAME="ACC用量监测.app"
 APP_BUNDLE="$DIST_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -15,7 +15,7 @@ if [[ "${1:-}" == "--skip-tests" ]]; then
 fi
 
 # Private 0700 temp directory for module cache & SPM scratch (F-08), cleaned automatically on exit.
-WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/usagemonitor-build.XXXXXX")"
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/accusagemonitor-build.XXXXXX")"
 chmod 700 "$WORK_TMP"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
@@ -51,7 +51,7 @@ BUILD_ARGS=(
     --package-path "$ROOT_DIR"
     --scratch-path "$SCRATCH_DIR"
     -c release
-    --product UsageMonitor
+    --product ACCUsageMonitor
 )
 if [[ -n "${BUILD_ARCH:-}" ]]; then
     BUILD_ARGS+=(--arch "$BUILD_ARCH")
@@ -60,7 +60,7 @@ fi
 swift build "${BUILD_ARGS[@]}"
 
 BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
-BIN_PATH="$BIN_DIR/UsageMonitor"
+BIN_PATH="$BIN_DIR/ACCUsageMonitor"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "错误：未找到编译产物 $BIN_PATH" >&2
     exit 1
@@ -69,9 +69,9 @@ fi
 echo "==> 组装应用包 $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
-cp "$BIN_PATH" "$MACOS_DIR/UsageMonitor"
-strip -x "$MACOS_DIR/UsageMonitor" 2>/dev/null || true
-chmod 755 "$MACOS_DIR/UsageMonitor"
+cp "$BIN_PATH" "$MACOS_DIR/ACCUsageMonitor"
+strip -x "$MACOS_DIR/ACCUsageMonitor" 2>/dev/null || true
+chmod 755 "$MACOS_DIR/ACCUsageMonitor"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 # Stamp version metadata from VERSION + Git (without dirtying Resources/Info.plist).
@@ -116,10 +116,10 @@ swift -module-cache-path "$MODULE_CACHE" "$ROOT_DIR/scripts/make_icon.swift" "$R
 echo "==> 代码签名（按组件签名，不使用已弃用 --deep）..."
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 if [[ "$SIGN_ID" == "-" ]]; then
-    codesign --force --options runtime --sign - "$MACOS_DIR/UsageMonitor"
+    codesign --force --options runtime --sign - "$MACOS_DIR/ACCUsageMonitor"
     codesign --force --options runtime --sign - "$APP_BUNDLE"
 else
-    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/UsageMonitor"
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$MACOS_DIR/ACCUsageMonitor"
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
 fi
 

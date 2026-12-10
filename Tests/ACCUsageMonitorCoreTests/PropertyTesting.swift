@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import UsageMonitorCore
+@testable import ACCUsageMonitorCore
 
 // MARK: - BL-020: Minimal property-testing toolkit (no third-party packages)
 //

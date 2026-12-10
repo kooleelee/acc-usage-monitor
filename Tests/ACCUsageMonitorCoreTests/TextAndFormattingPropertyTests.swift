@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import UsageMonitorCore
+@testable import ACCUsageMonitorCore
 
 // BL-020: historical text / model / formatting bugs rewritten as properties over generated inputs, plus finite-domain
 // proofs by exhaustion. Each test title names the bug IDs (see docs/PROPERTY_TESTS.md) or the invariant (INV-*).

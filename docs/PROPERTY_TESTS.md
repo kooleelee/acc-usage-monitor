@@ -1,7 +1,7 @@
 # 属性测试与不变量清单（BL-020）
 
 > 本文档记录两件事：**历史上修过的每个缺陷现在由哪个测试守护**，以及**代码里隐含的规则（不变量）逐条是怎么验证的**。
-> 测试代码在 `Tests/UsageMonitorCoreTests/` 下的 `PropertyTesting.swift`（工具）、`TextAndFormattingPropertyTests.swift`、`ParserPropertyTests.swift`、`StatePropertyTests.swift`。
+> 测试代码在 `Tests/ACCUsageMonitorCoreTests/` 下的 `PropertyTesting.swift`（工具）、`TextAndFormattingPropertyTests.swift`、`ParserPropertyTests.swift`、`StatePropertyTests.swift`。
 
 ## 一、三种测试是什么意思
 
@@ -115,7 +115,7 @@
 
 ### B. 保留示例测试（真实子进程 / 文件权限 / 定时器）
 
-`R2-01`、`R2-03`、`R3-08`、`R4-04`、`R4-05`、`R4-06`、`R4-15`、`R4-17`、`QUAL-3`、`C-06`（子进程回收、超时、取消、开机时长时钟）；`R3-03`、`R3-05`、`R3-10`、`R4-09`、`F-09`、`SEC-4`、`R4-18`（目录权限、软链、规范路径、工作目录、应用 ID 校验）；`F-08`、`C-04`、`F-12`、`NEW-1`、`ARCH-2`、`V-08`（重置后补刷、缓存迁移、测试临时文件、应用 ID 一致、服务登记表）。这些都在 `UsageMonitorCoreTests.swift` 中，测试标题带有对应编号。
+`R2-01`、`R2-03`、`R3-08`、`R4-04`、`R4-05`、`R4-06`、`R4-15`、`R4-17`、`QUAL-3`、`C-06`（子进程回收、超时、取消、开机时长时钟）；`R3-03`、`R3-05`、`R3-10`、`R4-09`、`F-09`、`SEC-4`、`R4-18`（目录权限、软链、规范路径、工作目录、应用 ID 校验）；`F-08`、`C-04`、`F-12`、`NEW-1`、`ARCH-2`、`V-08`（重置后补刷、缓存迁移、测试临时文件、应用 ID 一致、服务登记表）。这些都在 `ACCUsageMonitorCoreTests.swift` 中，测试标题带有对应编号。
 
 ### C. 对应代码已删除（BL-015 改用官方命令行后不再读取凭证）
 

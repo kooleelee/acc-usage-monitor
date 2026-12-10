@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import Darwin
 import Testing
-@testable import UsageMonitorCore
+@testable import ACCUsageMonitorCore
 
 /// Throwaway preferences for tests (`NEW-1`). A suite with a plain name leaves an empty plist in
 /// ~/Library/Preferences even after `removePersistentDomain` — cfprefsd writes it back after the test, so deleting
@@ -15,7 +15,7 @@ final class TestDefaults {
 
     init() {
         directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("usagemonitor-prefs-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("accusagemonitor-prefs-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         suite = directory.appendingPathComponent("prefs").path
         defaults = UserDefaults(suiteName: suite)!
@@ -414,7 +414,7 @@ struct EnvironmentAndProcessTests {
         #expect(CLIEnvironment.validateExecutablePath("/usr/bin/env") != nil)
 
         // Regular 0700 executable inside /tmp must still be rejected
-        let tmpBin = URL(fileURLWithPath: "/tmp/usagemonitor-evil-\(UUID().uuidString)")
+        let tmpBin = URL(fileURLWithPath: "/tmp/accusagemonitor-evil-\(UUID().uuidString)")
         try Data("#!/bin/sh\necho hi\n".utf8).write(to: tmpBin)
         _ = chmod(tmpBin.path, 0o700)
         defer { try? FileManager.default.removeItem(at: tmpBin) }
@@ -593,7 +593,7 @@ struct CacheAndGeometryTests {
     @Test("R2-11 & R2-06 regression: Cache enforces 0700/0600, recovers after dir deletion, and clamps future timestamps")
     func cachePermissionsRecoveryAndFutureTimestamp() throws {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("usagemonitor-test-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("accusagemonitor-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = UsageCacheStore(directory: dir)
@@ -640,7 +640,7 @@ struct CacheAndGeometryTests {
     @Test("R3-05 regression: UsageCacheStore rejects symlinked cacheDirectory without deleting target files")
     func cacheRejectsSymlinkedDirectory() throws {
         let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("usagemonitor-symlink-dir-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("accusagemonitor-symlink-dir-\(UUID().uuidString)", isDirectory: true)
         let realDir = base.appendingPathComponent("real", isDirectory: true)
         let linkDir = base.appendingPathComponent("link", isDirectory: true)
         try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
@@ -700,7 +700,7 @@ struct UsageStoreTests {
         defer { testDefaults.remove() }
 
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("usagemonitor-store-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("accusagemonitor-store-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let prefs = AppPreferences(defaults: defaults)
@@ -999,9 +999,9 @@ struct Round4RegressionTests {
 
         // Bundle identifier validation (R4-18)
         #expect(Sanitizer.validatedBundleIdentifier("com.koolee.Usage-Monitor.2") == "com.koolee.Usage-Monitor.2")
-        #expect(Sanitizer.validatedBundleIdentifier("../evil/path") == "com.koolee.usagemonitor")
-        #expect(Sanitizer.validatedBundleIdentifier("com..bad") == "com.koolee.usagemonitor")
-        #expect(Sanitizer.validatedBundleIdentifier("com.bad space") == "com.koolee.usagemonitor")
+        #expect(Sanitizer.validatedBundleIdentifier("../evil/path") == "com.koolee.accusagemonitor")
+        #expect(Sanitizer.validatedBundleIdentifier("com..bad") == "com.koolee.accusagemonitor")
+        #expect(Sanitizer.validatedBundleIdentifier("com.bad space") == "com.koolee.accusagemonitor")
     }
 
     @Test("R4-09 & R4-13: UsageCacheStore rejects group-accessible dir, 0644 file, symlink target, and >512KB payloads")
@@ -2853,7 +2853,7 @@ struct FullAuditFixTests {
         for source in ["CodexProvider", "AntigravityProvider", "ClaudeCodeProvider"] {
             let url = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Sources/UsageMonitorCore/\(source).swift")
+                .appendingPathComponent("Sources/ACCUsageMonitorCore/\(source).swift")
             let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
             #expect(!text.isEmpty)
             #expect(!text.contains("不读终端 PATH"))
@@ -3020,7 +3020,7 @@ struct UrgencyFirstPresentationTests {
         let testDefaults = TestDefaults()
         let defaults = testDefaults.defaults
         defer { testDefaults.remove() }
-        defaults.set("compact", forKey: "usageMonitor.displayMode")
+        defaults.set("compact", forKey: "accUsageMonitor.displayMode")
 
         let p1 = AppPreferences(defaults: defaults)
         #expect(p1.cardStyle == .standard)
@@ -3185,7 +3185,7 @@ struct BL019AuditFixTests {
         t.defaults.set(7, forKey: "probe")
         #expect(t.defaults.integer(forKey: "probe") == 7)
         let prefsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
-        let leaked = try FileManager.default.contentsOfDirectory(atPath: prefsDir.path).filter { $0.hasPrefix("usagemonitor-prefs-") }
+        let leaked = try FileManager.default.contentsOfDirectory(atPath: prefsDir.path).filter { $0.hasPrefix("accusagemonitor-prefs-") }
         #expect(leaked.isEmpty)
         t.remove()
     }
@@ -3296,5 +3296,73 @@ struct BL019AuditFixTests {
         #expect(items.map(\.provider) == [.codex, .antigravity])
         #expect(items[0].content == .quotas(fiveHour: .percent(0, .stale), weekly: .percent(44, .stale)))
         #expect(items[1].content == .unavailable)
+    }
+}
+
+// MARK: - BL-021 Rename: one-time migration from the pre-rename app ID
+
+@Suite("BL-021 Legacy preference migration")
+struct LegacyPreferenceMigrationTests {
+    @Test("Copies every whitelisted setting from the old app ID, under the new key names")
+    func copiesWhitelistedKeys() {
+        let test = TestDefaults()
+        defer { test.remove() }
+        let legacy: [String: Any] = [
+            "usageMonitor.pinMode": "floating",
+            "usageMonitor.refreshIntervalMinutes": 15,
+            "usageMonitor.menuBarPercent": false,
+            "usageMonitor.widgetVisible": false,
+            "usageMonitor.enabledProviders": ["codex", "claudeCode"],
+            "usageMonitor.windowAnchorX": 120.5,
+            "usageMonitor.windowAnchorTopY": 800.0,
+            "usageMonitor.hasWindowAnchor": true,
+            "usageMonitor.cardStyle": "mini",
+            "usageMonitor.legacyLaunchAtLoginCleaned": true,
+        ]
+        let copied = AppPreferences.migrateLegacyPreferences(legacyValues: legacy, into: test.defaults)
+        #expect(copied == 10)
+        #expect(test.defaults.string(forKey: AppPreferences.Keys.pinMode) == "floating")
+        #expect(test.defaults.integer(forKey: AppPreferences.Keys.refreshInterval) == 15)
+        #expect(test.defaults.object(forKey: AppPreferences.Keys.menuBarPercent) as? Bool == false)
+        #expect(test.defaults.stringArray(forKey: AppPreferences.Keys.enabledProviders) == ["codex", "claudeCode"])
+        #expect(test.defaults.double(forKey: AppPreferences.Keys.anchorX) == 120.5)
+        #expect(test.defaults.bool(forKey: AppPreferences.Keys.hasAnchor))
+        #expect(test.defaults.string(forKey: AppPreferences.Keys.cardStyle) == "mini")
+        #expect(test.defaults.bool(forKey: AppPreferences.Keys.legacyLaunchAtLoginCleaned))
+    }
+
+    @Test("Never overwrites a new setting, skips unknown keys and odd value types, and runs only once")
+    func conservativeAndOnce() {
+        let test = TestDefaults()
+        defer { test.remove() }
+        test.defaults.set("desktop", forKey: AppPreferences.Keys.pinMode)
+        let legacy: [String: Any] = [
+            "usageMonitor.pinMode": "floating",
+            "usageMonitor.displayMode": "compact",
+            "usageMonitor.cardStyle": ["not": "a string"],
+            "other.app.key": "x",
+        ]
+        #expect(AppPreferences.migrateLegacyPreferences(legacyValues: legacy, into: test.defaults) == 0)
+        #expect(test.defaults.string(forKey: AppPreferences.Keys.pinMode) == "desktop")
+        #expect(test.defaults.object(forKey: AppPreferences.Keys.cardStyle) == nil)
+        #expect(test.defaults.object(forKey: "accUsageMonitor.displayMode") == nil)
+        #expect(test.defaults.bool(forKey: AppPreferences.Keys.legacyPreferencesMigrated))
+
+        // A second run (e.g. the old app wrote again later) changes nothing.
+        let again = AppPreferences.migrateLegacyPreferences(
+            legacyValues: ["usageMonitor.refreshIntervalMinutes": 30],
+            into: test.defaults
+        )
+        #expect(again == 0)
+        #expect(test.defaults.object(forKey: AppPreferences.Keys.refreshInterval) == nil)
+    }
+
+    @Test("A fresh install with no old settings is marked done and keeps defaults")
+    func freshInstall() {
+        let test = TestDefaults()
+        defer { test.remove() }
+        #expect(AppPreferences.migrateLegacyPreferences(legacyValues: nil, into: test.defaults) == 0)
+        #expect(test.defaults.bool(forKey: AppPreferences.Keys.legacyPreferencesMigrated))
+        #expect(AppIdentity.legacyBundleIdentifier != AppIdentity.defaultBundleIdentifier)
     }
 }

@@ -487,9 +487,12 @@ public struct CachedUsageData: Codable, Equatable, Sendable {
 // MARK: - App Identity
 
 /// ARCH-2：应用 ID 只在这里定义一次（须与 `Resources/Info.plist` 的 `CFBundleIdentifier` 一致，有测试守护）。
-/// fork 后想改 ID 时改这里和 Info.plist 两处即可；注意改 ID 会让已有用户的设置与缓存失效。
+/// fork 后想改 ID 时改这里和 Info.plist 两处即可；注意改 ID 会让已有用户的设置与缓存失效
+/// （BL-021 改名时用 `AppPreferences.migrateLegacyPreferences` 搬运了设置）。
 public enum AppIdentity {
-    public static let defaultBundleIdentifier = "com.koolee.usagemonitor"
+    public static let defaultBundleIdentifier = "com.koolee.accusagemonitor"
+    /// BL-021：改名前（v1.5.1 及更早）的应用 ID，只用于一次性设置搬家与 v1.1.0 开机自启残留清理。
+    public static let legacyBundleIdentifier = "com.koolee.usagemonitor"
 }
 
 // MARK: - Widget Preferences Types

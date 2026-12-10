@@ -11,16 +11,52 @@ public final class AppPreferences {
     public static let refreshIntervalPresets = [1, 3, 5, 10, 15, 30]
 
     public enum Keys {
-        public static let pinMode = "usageMonitor.pinMode"
-        public static let refreshInterval = "usageMonitor.refreshIntervalMinutes"
-        public static let menuBarPercent = "usageMonitor.menuBarPercent"
-        public static let widgetVisible = "usageMonitor.widgetVisible"
-        public static let enabledProviders = "usageMonitor.enabledProviders"
-        public static let anchorX = "usageMonitor.windowAnchorX"
-        public static let anchorTopY = "usageMonitor.windowAnchorTopY"
-        public static let hasAnchor = "usageMonitor.hasWindowAnchor"
-        /// BL-019. A new key on purpose: the legacy `usageMonitor.displayMode` may still hold the removed "compact".
-        public static let cardStyle = "usageMonitor.cardStyle"
+        public static let pinMode = "accUsageMonitor.pinMode"
+        public static let refreshInterval = "accUsageMonitor.refreshIntervalMinutes"
+        public static let menuBarPercent = "accUsageMonitor.menuBarPercent"
+        public static let widgetVisible = "accUsageMonitor.widgetVisible"
+        public static let enabledProviders = "accUsageMonitor.enabledProviders"
+        public static let anchorX = "accUsageMonitor.windowAnchorX"
+        public static let anchorTopY = "accUsageMonitor.windowAnchorTopY"
+        public static let hasAnchor = "accUsageMonitor.hasWindowAnchor"
+        /// BL-019. A new key on purpose: the legacy `usageMonitor.displayMode` may still hold the removed "compact"
+        /// (BL-021: that key is not migrated, so it no longer exists under the new app ID).
+        public static let cardStyle = "accUsageMonitor.cardStyle"
+        /// F-03 one-time cleanup marker (read by the executable's `LegacyLaunchAtLoginCleanup`).
+        public static let legacyLaunchAtLoginCleaned = "accUsageMonitor.legacyLaunchAtLoginCleaned"
+        /// BL-021 marker: preferences were already migrated from the pre-rename app ID.
+        public static let legacyPreferencesMigrated = "accUsageMonitor.legacyPreferencesMigrated"
+
+        static let prefix = "accUsageMonitor."
+        /// BL-021：改名前（v1.5.1 及更早）的偏好键前缀。
+        static let legacyPrefix = "usageMonitor."
+        /// BL-021：从旧应用 ID 搬运的键（白名单）。
+        static let migratable = [
+            pinMode, refreshInterval, menuBarPercent, widgetVisible, enabledProviders,
+            anchorX, anchorTopY, hasAnchor, cardStyle, legacyLaunchAtLoginCleaned,
+        ]
+    }
+
+    /// BL-021：把改名前旧应用 ID（`AppIdentity.legacyBundleIdentifier`）偏好域里的设置搬到新偏好域。
+    /// 只搬一次（以标记键为准，没有旧设置也记为已搬）；只搬白名单里的键、只在新键尚不存在时写入、只接受
+    /// 字符串 / 数字 / 布尔 / 字符串数组；不删除旧数据。值的合法性仍由各属性读取时自行校验（枚举、刷新间隔夹取）。
+    /// 返回搬运的键数。
+    @discardableResult
+    public nonisolated static func migrateLegacyPreferences(
+        legacyValues: [String: Any]?,
+        into defaults: UserDefaults = .standard
+    ) -> Int {
+        guard !defaults.bool(forKey: Keys.legacyPreferencesMigrated) else { return 0 }
+        var copied = 0
+        for key in Keys.migratable {
+            let legacyKey = Keys.legacyPrefix + key.dropFirst(Keys.prefix.count)
+            guard defaults.object(forKey: key) == nil, let value = legacyValues?[legacyKey] else { continue }
+            guard value is String || value is NSNumber || value is [String] else { continue }
+            defaults.set(value, forKey: key)
+            copied += 1
+        }
+        defaults.set(true, forKey: Keys.legacyPreferencesMigrated)
+        return copied
     }
 
     private let defaults: UserDefaults

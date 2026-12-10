@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import Observation
-import UsageMonitorCore
+import ACCUsageMonitorCore
 
 /// Single source for the refresh-icon rotation period: `main.swift` aligns the spin end to whole turns
 /// and `WidgetView` renders the rotation; both must use the same value (F-11 partial).
@@ -52,7 +52,7 @@ final class DesktopWidgetWindow: NSPanel, NSWindowDelegate {
 
         isOpaque = false
         backgroundColor = .clear
-        title = "AI 用量监测"
+        title = "ACC 用量监测"
         hasShadow = true
         isMovable = true
         // Let `sendEvent(_:)` be the single owner of dragging so it never conflicts with background drag loops (R4-01).
