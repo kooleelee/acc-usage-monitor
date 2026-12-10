@@ -8,11 +8,11 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-light.png">
-  <img src="docs/images/widget-light.png" width="580" alt="AI 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
+  <img src="docs/images/widget-light.png" width="654" alt="AI 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
 </picture>
 </p>
 
-<p align="center"><sub>左：标准卡片　右上：极简卡片　下方：菜单栏额度横条（演示数据，深浅外观跟随系统）</sub></p>
+<p align="center"><sub>左：标准卡片　右：极简卡片（上）与菜单栏额度横条（下）（演示数据，深浅外观跟随系统）</sub></p>
 
 ## 功能特性
 

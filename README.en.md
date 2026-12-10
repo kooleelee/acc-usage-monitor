@@ -10,11 +10,11 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-light.png">
-  <img src="docs/images/widget-light.png" width="580" alt="AI Usage Monitor screenshot: standard card, mini card and menu bar strip">
+  <img src="docs/images/widget-light.png" width="654" alt="AI Usage Monitor screenshot: standard card, mini card and menu bar strip">
 </picture>
 </p>
 
-<p align="center"><sub>Left: standard card · Top right: mini card · Bottom: menu bar strip (demo data; follows the system light/dark appearance)</sub></p>
+<p align="center"><sub>Left: standard card · Right: mini card (top) and menu bar strip (bottom) (demo data; follows the system light/dark appearance)</sub></p>
 
 ## Features
 
