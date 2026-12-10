@@ -2959,40 +2959,14 @@ struct UrgencyFirstPresentationTests {
         #expect(QuotaTier.allCases.sorted() == [.normal, .notice, .low, .critical, .exhausted])
     }
 
-    @Test("5-hour cell is dimmed only when the weekly window is critical or used up and 5-hour itself is not")
-    func cappedByWeekly() {
-        func group(_ five: Double, _ weekly: Double) -> QuotaGroup {
-            QuotaGroup(id: "g", title: "G", windows: [window("5h", five, minutes: 300), window("7d", weekly, minutes: 10_080)])
-        }
-        let agy = group(1.0, 0.02)
-        #expect(agy.cellStyle(for: agy.windows[0], isStale: false) == .capped)
-        #expect(agy.cellStyle(for: agy.windows[1], isStale: false) == .tier(.critical))
-
-        let codex = group(0.92, 0.28)   // weekly only "low": 5-hour stays as is
-        #expect(codex.cellStyle(for: codex.windows[0], isStale: false) == .tier(.normal))
-        #expect(codex.cellStyle(for: codex.windows[1], isStale: false) == .tier(.low))
-
-        let bothLow = group(0.05, 0.0)  // 5-hour already critical keeps its red
-        #expect(bothLow.cellStyle(for: bothLow.windows[0], isStale: false) == .tier(.critical))
-        #expect(bothLow.cellStyle(for: bothLow.windows[1], isStale: false) == .tier(.exhausted))
-
-        // Stale data wins over everything; the weekly cell itself is never "capped".
-        #expect(agy.cellStyle(for: agy.windows[0], isStale: true) == .stale)
-        #expect(agy.cellStyle(for: agy.windows[1], isStale: true) == .stale)
-
-        // Only the main weekly window caps the 5-hour one: an exhausted per-model weekly (Claude Opus) does not.
-        let claude = QuotaGroup(id: "c", title: "Claude", windows: [
-            window("5h", 0.61, minutes: 300), window("7d", 0.33, minutes: 10_080),
-            window("7d-sonnet", 0.45, minutes: 10_080), window("7d-opus", 0.0, minutes: 10_080),
-        ])
-        #expect(claude.cellStyle(for: claude.windows[0], isStale: false) == .tier(.normal))
-        #expect(claude.cellStyle(for: claude.windows[3], isStale: false) == .tier(.exhausted))
-        let claudeWeeklyOut = QuotaGroup(id: "c", title: "Claude", windows: [
-            window("5h", 0.61, minutes: 300), window("7d", 0.04, minutes: 10_080), window("7d-opus", 0.9, minutes: 10_080),
-        ])
-        #expect(claudeWeeklyOut.cellStyle(for: claudeWeeklyOut.windows[0], isStale: false) == .capped)
-        let fiveHourOnly = QuotaGroup(id: "f", title: "F", windows: [window("5h", 0.5, minutes: 300)])
-        #expect(fiveHourOnly.cellStyle(for: fiveHourOnly.windows[0], isStale: false) == .tier(.normal))
+    @Test("Each cell follows only its own percent: a used-up weekly window no longer dims a full 5-hour one")
+    func cellStyleIsPerWindow() {
+        let five = window("5h", 1.0, minutes: 300)
+        let weekly = window("7d", 0.02, minutes: 10_080)
+        #expect(five.cellStyle(isStale: false) == .tier(.normal))
+        #expect(weekly.cellStyle(isStale: false) == .tier(.critical))
+        #expect(five.cellStyle(isStale: true) == .stale)
+        #expect(weekly.cellStyle(isStale: true) == .stale)
     }
 
     @Test("Compact countdown rounds up to one unit and never shows a sooner recovery")
@@ -3070,7 +3044,7 @@ struct UrgencyFirstPresentationTests {
         #expect(items.map(\.provider) == [.codex, .claudeCode, .antigravity])
         #expect(items[0].content == .quotas(fiveHour: .recovering("2h"), weekly: .percent(44, .tier(.notice))))
         #expect(items[1].content == .failed)
-        #expect(items[2].content == .quotas(fiveHour: .percent(100, .capped), weekly: .percent(2, .tier(.critical))))
+        #expect(items[2].content == .quotas(fiveHour: .percent(100, .tier(.normal)), weekly: .percent(2, .tier(.critical))))
 
         // Disabled services disappear from the strip entirely.
         store.setProviderEnabled(.claudeCode, enabled: false, refreshIfEnabled: false)

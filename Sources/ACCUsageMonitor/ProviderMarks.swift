@@ -240,7 +240,7 @@ enum MenuBarStripRenderer {
         case let .percent(value, style):
             let (color, isBold): (NSColor, Bool) = {
                 switch style {
-                case .capped, .stale: return (.tertiaryLabelColor, false)
+                case .stale: return (.tertiaryLabelColor, false)
                 case let .tier(tier):
                     switch tier {
                     case .normal: return (.labelColor, false)

@@ -41,11 +41,9 @@ public enum QuotaTier: Int, Comparable, Sendable, CaseIterable {
     }
 }
 
-/// 一个额度格子最终怎么画（档位之外，再叠加「被更长周期卡住」与「数据已过期」）。
+/// 一个额度格子最终怎么画：只看它自己的剩余百分比；刷新失败时显示的旧数据一律变灰。
 public enum QuotaCellStyle: Equatable, Sendable {
     case tier(QuotaTier)
-    /// 同一服务的每周额度已告急或用完，5 小时数字并不代表真实可用量：变淡。
-    case capped
     /// 最近一次刷新失败，显示的是旧数据：变灰 + 虚线。
     case stale
 
@@ -57,26 +55,9 @@ public enum QuotaCellStyle: Equatable, Sendable {
 
 public extension QuotaWindow {
     var tier: QuotaTier { QuotaTier(remainingPercent: remainingPercent) }
-}
 
-public extension QuotaGroup {
-    /// 5 小时额度自身还没告急，而同组更长周期（每周）额度已告急或用完时，5 小时数字会误导：视为被卡住。
-    /// 主周期窗口：组内第一个非 5 小时窗口（即「每周」总额度）。Claude 的 Sonnet / Opus 等分模型周额度排在其后，
-    /// 只限制对应模型，不会卡住 5 小时额度，所以不参与「被卡住」判断。
-    var primaryLongerWindow: QuotaWindow? {
-        windows.first { !$0.isFiveHourWindow }
-    }
-
-    func isCappedByLongerWindow(_ window: QuotaWindow) -> Bool {
-        guard window.isFiveHourWindow, window.tier < .critical,
-              let longer = primaryLongerWindow else { return false }
-        return longer.tier >= .critical
-    }
-
-    func cellStyle(for window: QuotaWindow, isStale: Bool) -> QuotaCellStyle {
-        if isStale { return .stale }
-        if isCappedByLongerWindow(window) { return .capped }
-        return .tier(window.tier)
+    func cellStyle(isStale: Bool) -> QuotaCellStyle {
+        isStale ? .stale : .tier(tier)
     }
 }
 
@@ -146,7 +127,7 @@ public extension UsageStore {
             let weekly = group.windows.first(where: { !$0.isFiveHourWindow })
             func cell(_ window: QuotaWindow?) -> MenuBarStripItem.Cell? {
                 guard let window else { return nil }
-                let style = group.cellStyle(for: window, isStale: isStale)
+                let style = window.cellStyle(isStale: isStale)
                 if style == .tier(.exhausted) {
                     return .recovering(QuotaFormatter.formatCompactCountdown(for: window.resetState, now: now))
                 }

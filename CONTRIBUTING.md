@@ -10,6 +10,7 @@
 - macOS 14 及以上、Apple 芯片；只需要 Apple Command Line Tools，**不需要 Xcode**。
 - 构建与测试统一使用：`TMPDIR=/tmp ./scripts/build_app.sh`。它会依次运行全部单元测试（Swift Testing）、Release 编译与签名校验。请不要直接运行 `swift test`：仅有 Command Line Tools 时缺少测试框架路径，脚本已经处理好了。
 - 自检数据源：`./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe`。
+- 一键完整验收：`TMPDIR=/tmp ./scripts/acceptance.sh`（在上面两步之外，还会重启应用并检查有没有新的崩溃日志；会关闭正在运行的本应用）。
 
 ### 代码约定
 - 部署目标为 macOS 14：不要使用 macOS 15 及以上才有的 API（例如 `Synchronization.Mutex`，请用 `OSAllocatedUnfairLock`）。
@@ -34,6 +35,7 @@ Thanks for helping improve ACC Usage Monitor! Please keep the following in mind.
 - macOS 14 or later on Apple silicon. The Apple Command Line Tools are enough; **Xcode is not required**.
 - Build and test with `TMPDIR=/tmp ./scripts/build_app.sh`. It runs every unit test (Swift Testing), then the release build, then the code-signature check. Please don't run `swift test` directly: with the Command Line Tools alone it can't find the testing framework, and the script handles that for you.
 - To check every data source: `./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe`.
+- Full acceptance check: `TMPDIR=/tmp ./scripts/acceptance.sh`. On top of the two steps above, it restarts the app and looks for new crash reports (it quits the running copy of the app).
 
 ### Code rules
 - The deployment target is macOS 14. Don't use APIs that need macOS 15 or later (for example `Synchronization.Mutex`; use `OSAllocatedUnfairLock` instead).

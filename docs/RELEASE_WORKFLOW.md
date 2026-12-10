@@ -48,8 +48,7 @@ git checkout -b feat/<feature-name>
 ### 第 2 步：小步实现并随时验证
 - 编码完成后运行打包脚本（自动执行全部 Swift Testing 单元测试 + Release 构建 + 代码签名校验）：
 ```bash
-TMPDIR=/tmp ./scripts/build_app.sh
-./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
+TMPDIR=/tmp ./scripts/acceptance.sh   # 单测 + 编译签名 + --probe + 重启小组件 + 崩溃日志检查
 ```
 - 在 [`CHANGELOG.md`](../CHANGELOG.md) 的 `## [Unreleased]` 下实时记录本次改动（新增 / 变更 / 修复）。
 

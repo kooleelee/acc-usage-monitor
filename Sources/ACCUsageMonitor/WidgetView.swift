@@ -66,7 +66,7 @@ enum CardMetrics {
 
 // MARK: - Tier Palette
 
-/// 「越紧急越醒目」：正常不上色；留意只变字；偏低整格黄；告急/用完整格红；被卡住与旧数据变淡。
+/// 「越紧急越醒目」：正常不上色；留意只变字；偏低整格黄；告急/用完整格红；旧数据变灰。
 struct TileColors {
     var fill: Color
     var border: Color
@@ -88,12 +88,6 @@ struct TileColors {
         let redText = dark ? Color(hex: 0xFCA5A5) : Color(hex: 0xB91C1C)
 
         switch style {
-        case .capped:
-            return TileColors(
-                fill: Color.primary.opacity(dark ? 0.03 : 0.025), border: Color.primary.opacity(0.06),
-                number: Color.primary.opacity(0.32), countdown: Color.primary.opacity(0.30),
-                bar: Color.primary.opacity(0.16), track: track
-            )
         case .stale:
             return TileColors(
                 fill: Color.primary.opacity(dark ? 0.03 : 0.025), border: Color.primary.opacity(dark ? 0.26 : 0.22),
@@ -469,7 +463,7 @@ struct WidgetView: View {
                 QuotaTile(
                     groupTitle: group.title,
                     window: window,
-                    style: group.cellStyle(for: window, isStale: isStale),
+                    style: window.cellStyle(isStale: isStale),
                     now: store.now,
                     showsLabel: showsLabel,
                     colorScheme: colorScheme,
@@ -577,7 +571,7 @@ struct WidgetView: View {
                     MiniQuotaCell(
                         groupTitle: group.title,
                         window: window,
-                        style: group.cellStyle(for: window, isStale: isStale),
+                        style: window.cellStyle(isStale: isStale),
                         now: store.now,
                         colorScheme: colorScheme
                     )
@@ -678,13 +672,8 @@ enum QuotaTileText {
     static func help(groupTitle: String, window: QuotaWindow, style: QuotaCellStyle, now: Date) -> String {
         let countdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
         var text = "\(groupTitle) · \(window.label)：剩余 \(window.remainingPercent)%（\(countdown)）"
-        switch style {
-        case .capped:
-            text += "\n每周额度已不足 \(QuotaTier.criticalBelowPercent)%，实际可用量受每周额度限制"
-        case .stale:
+        if style == .stale {
             text += "\n最近一次刷新失败，这是之前的数据"
-        case .tier:
-            break
         }
         return text
     }
@@ -693,7 +682,6 @@ enum QuotaTileText {
         let countdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
         let status: String
         switch style {
-        case .capped: status = "，受每周额度限制"
         case .stale: status = "，旧数据"
         case let .tier(tier):
             switch tier {

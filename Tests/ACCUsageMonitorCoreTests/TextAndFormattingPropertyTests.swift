@@ -248,47 +248,18 @@ struct TextAndFormattingPropertyTests {
 
     // MARK: Cell styles (BL-019, B19, QUAL-B19-04)
 
-    @Test("BL-019 / QUAL-B19-04 (proof): stale greys every cell; only a 5-hour cell is dimmed, only by the main weekly window, only when it is not urgent itself — all 101×101 percent pairs × 3 group shapes")
+    @Test("BL-019 / BL-023 (proof): every cell shows its own tier, or grey when stale — all 101 percents")
     func cellStyleProof() {
-        func window(_ id: String, _ pct: Int, fiveHour: Bool) -> QuotaWindow {
-            QuotaWindow(
-                id: id, label: fiveHour ? "5小时额度" : "每周额度", shortLabel: fiveHour ? "5小时" : "每周",
-                remainingFraction: Double(pct) / 100, resetState: .unknown, windowMinutes: fiveHour ? 300 : 10_080
-            )
+        let windows = (0...100).flatMap { pct in
+            [true, false].map { fiveHour in
+                QuotaWindow(
+                    id: fiveHour ? "5h" : "7d", label: fiveHour ? "5小时额度" : "每周额度", shortLabel: fiveHour ? "5小时" : "每周",
+                    remainingFraction: Double(pct) / 100, resetState: .unknown, windowMinutes: fiveHour ? 300 : 10_080
+                )
+            }
         }
-        let fiveHours = (0...100).map { window("5h", $0, fiveHour: true) }
-        let weeklies = (0...100).map { window("7d", $0, fiveHour: false) }
-        let sonnet = QuotaWindow(id: "s", label: "Sonnet 每周", shortLabel: "Sonnet", remainingFraction: 0, resetState: .unknown, windowMinutes: 10_080)
-
-        func cases(_ shapes: [Int]) -> [(Int, Int, Int)] {
-            var out: [(Int, Int, Int)] = []
-            for a in 0...100 { for b in 0...100 { for shape in shapes { out.append((a, b, shape)) } } }
-            return out
-        }
-        let holds = { (c: (Int, Int, Int)) -> Bool in
-            let (a, b, shape) = c
-            let fh = fiveHours[a]
-            let wk = weeklies[b]
-            // Shape 0: 5h + weekly. Shape 1: 5h + weekly + used-up Sonnet week. Shape 2: 5h + used-up Sonnet week only.
-            let windows: [QuotaWindow] = shape == 0 ? [fh, wk] : shape == 1 ? [fh, wk, sonnet] : [fh, sonnet]
-            let group = QuotaGroup(id: "g", title: "G", windows: windows)
-            for w in windows where group.cellStyle(for: w, isStale: true) != .stale { return false }
-            // Documented rule (BL-019): per-model weeks (Sonnet / Opus) never dim the 5-hour cell, even when the
-            // all-models week is missing from the output.
-            let main: QuotaWindow? = shape == 2 ? nil : wk
-            let expectCapped = fh.tier < .critical && (main?.tier ?? .normal) >= .critical
-            let fhStyle = group.cellStyle(for: fh, isStale: false)
-            guard fhStyle == (expectCapped ? .capped : .tier(fh.tier)) else { return false }
-            // Weekly-type windows are never dimmed by anything.
-            for w in windows where !w.isFiveHourWindow && group.cellStyle(for: w, isStale: false) != .tier(w.tier) { return false }
-            return true
-        }
-        proveForAll(cases([0, 1]), holds)
-        // Known counterexample, deferred as B19-SLOT: when the all-models week is missing from the output, the
-        // first other window (here Sonnet's week) is taken as the main week and dims the 5-hour cell. Fixing it
-        // means choosing columns by meaning in one shared place (widget, mini card, menu bar) — a layout change.
-        withKnownIssue("B19-SLOT：缺少「全部模型」每周额度时，Sonnet 每周额度被当成主每周额度") {
-            proveForAll(cases([2]), holds)
+        proveForAll(windows) { w in
+            w.cellStyle(isStale: false) == .tier(w.tier) && w.cellStyle(isStale: true) == .stale
         }
     }
 
