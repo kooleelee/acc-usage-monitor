@@ -31,6 +31,9 @@ public final class UsageStore {
     public var onStatusSummaryChanged: (() -> Void)?
     /// Fired when a single provider finishes refreshing (nil error = success), enabling per-provider wake retries (R4-11).
     public var onProviderRefreshCompleted: ((ProviderID, ProviderError?) -> Void)?
+    /// Fired after each clock tick moves `now`, so views outside SwiftUI (the menu bar strip, its tooltip) follow the
+    /// same minute-by-minute countdown as the widget instead of waiting for the next refresh (BL-024, B19-CLOCK).
+    public var onClockTick: (() -> Void)?
 
     private static let logger = Logger(subsystem: AppIdentity.defaultBundleIdentifier, category: "Refresh")
 
@@ -399,7 +402,8 @@ public final class UsageStore {
 
     // MARK: - Unified Timer Lifecycle & Shutdown (R2-13, R2-23)
 
-    /// Independently reconciles `clockTimer` (widget visible only) and `refreshTimer` (widget or menu bar active).
+    /// Independently reconciles `clockTimer` (anything with a countdown on screen: the widget, or the menu bar strip
+    /// since BL-024) and `refreshTimer` (widget or menu bar active).
     public func updateTimerLifecycle(
         clockActive: Bool,
         refreshActive: Bool,
@@ -523,6 +527,7 @@ public final class UsageStore {
                 guard let self, !self.isShutDown, self.clockTimerActive else { return }
                 self.now = self.clock()
                 self.reconcileClockTimerCadence()
+                self.onClockTick?()
             }
         }
         timer.tolerance = targetInterval >= 600 ? 60.0 : 10.0

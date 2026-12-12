@@ -3003,19 +3003,22 @@ struct UrgencyFirstPresentationTests {
         #expect(weekly.cellStyle(isStale: true) == .stale)
     }
 
-    @Test("Compact countdown rounds up to one unit and never shows a sooner recovery")
+    @Test("BL-024: compact countdown shows minutes like the main tile (2h28m, not 3h)")
     func compactCountdown() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func at(_ seconds: TimeInterval) -> String? {
             QuotaFormatter.formatCompactCountdown(for: .scheduled(now.addingTimeInterval(seconds)), now: now)
         }
+        // The reported case: 2 h 28 min 40 s left showed as `3h` in the menu bar while the main tile said `2h 28m`.
+        #expect(at(2 * 3_600 + 28 * 60 + 40) == "2h28m")
         #expect(at(30) == "1m")
         #expect(at(45 * 60) == "45m")
-        #expect(at(59 * 60 + 1) == "1h")
-        #expect(at(72 * 60) == "2h")
+        #expect(at(59 * 60 + 1) == "59m")
+        #expect(at(72 * 60) == "1h12m")
         #expect(at(3_600) == "1h")
-        #expect(at(23 * 3_600 + 1) == "1d")
-        #expect(at(3 * 86_400 + 15 * 3_600) == "4d")
+        #expect(at(23 * 3_600 + 59 * 60 + 59) == "23h59m")
+        #expect(at(3 * 86_400 + 15 * 3_600) == "3d15h")
+        #expect(at(3 * 86_400 + 59 * 60) == "3d")
         #expect(at(-10) == "Now")
         #expect(QuotaFormatter.formatCompactCountdown(for: .untouched, now: now) == nil)
         #expect(QuotaFormatter.formatCompactCountdown(for: .unknown, now: now) == nil)
@@ -3048,7 +3051,8 @@ struct UrgencyFirstPresentationTests {
         defer { testDefaults.remove() }
         let prefs = AppPreferences(defaults: defaults)
 
-        let reset = Date().addingTimeInterval(72 * 60)
+        // 30 s of slack so the few seconds the test takes never tick the minute over (BL-024 shows minutes).
+        let reset = Date().addingTimeInterval(72 * 60 + 30)
         let codex = ProviderSnapshot(providerID: .codex, groups: [QuotaGroup(id: "c", title: "Codex", windows: [
             window("5h", 0.0, minutes: 300, reset: .scheduled(reset)), window("7d", 0.44, minutes: 10_080),
         ])])
@@ -3076,7 +3080,7 @@ struct UrgencyFirstPresentationTests {
 
         let items = store.menuBarStripItems
         #expect(items.map(\.provider) == [.codex, .claudeCode, .antigravity])
-        #expect(items[0].content == .quotas(fiveHour: .recovering("2h"), weekly: .percent(44, .tier(.notice))))
+        #expect(items[0].content == .quotas(fiveHour: .recovering("1h12m"), weekly: .percent(44, .tier(.notice))))
         #expect(items[1].content == .failed)
         #expect(items[2].content == .quotas(fiveHour: .percent(100, .tier(.normal)), weekly: .percent(2, .tier(.critical))))
 

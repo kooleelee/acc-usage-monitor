@@ -194,6 +194,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.updateStatusItemAppearance()
             self.updateOpenStatusMenuIfNeeded()
         }
+        // BL-024 / B19-CLOCK: redraw the strip (only when its text changed) and the tooltip on every clock tick, so the
+        // menu bar countdown and「X分钟前」match the widget instead of lagging up to one refresh interval.
+        store.onClockTick = { [weak self] in
+            self?.updateStatusItemAppearance()
+        }
         store.onProviderRefreshCompleted = { [weak self] id, error in
             self?.handleProviderRefreshCompleted(id: id, error: error)
         }
@@ -279,8 +284,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
             return
         }
-        let clockActive = preferences.isWidgetVisible
-        let refreshActive = preferences.isWidgetVisible || preferences.showPercentInMenuBar
+        // BL-024: the menu bar strip shows countdowns to the minute too, so the clock also runs for it alone.
+        let clockActive = preferences.isWidgetVisible || preferences.showPercentInMenuBar
+        let refreshActive = clockActive
         store.updateTimerLifecycle(
             clockActive: clockActive,
             refreshActive: refreshActive,

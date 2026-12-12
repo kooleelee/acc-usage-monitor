@@ -142,31 +142,34 @@ struct TextAndFormattingPropertyTests {
 
     // MARK: Countdown & relative-time formatting
 
-    @Test("BL-019 (proof): compact countdown never shows a sooner recovery and over-reports by under one unit — every second up to 8 days")
+    @Test("BL-024 (proof): the compact countdown is exactly the main-tile text without the space — every second up to 8 days")
     func compactCountdownProof() {
         proveForAll(1...(8 * 86_400)) { (d: Int) -> Bool in
-            guard let text = QuotaFormatter.formatCompactCountdown(for: .scheduled(fixedNow.addingTimeInterval(Double(d))), now: fixedNow),
-                  let shown = countdownSeconds(text)
-            else { return false }
-            let unit = text.hasSuffix("d") ? 86_400 : text.hasSuffix("h") ? 3_600 : 60
-            return shown >= d && shown - d < unit
+            let state = QuotaResetState.scheduled(fixedNow.addingTimeInterval(Double(d)))
+            guard let text = QuotaFormatter.formatCompactCountdown(for: state, now: fixedNow) else { return false }
+            let main = QuotaFormatter.formatShortCountdown(for: state, now: fixedNow)
+            return !text.contains(" ") && text == main.replacingOccurrences(of: " ", with: "")
         }
     }
 
-    @Test("BL-019 / INV-CEIL: the compact countdown never under-reports for fractional seconds either")
+    @Test("BL-024: the compact countdown matches the main tile for fractional seconds too, and is never more than a minute off")
     func compactCountdownRealSeconds() {
         forAll(
             PropertyConfig.scaled(2_000),
             generate: { (rng: inout PRNG) -> Double in
-                // Land just past whole minutes / hours / days, where truncation used to lose the fraction.
+                // Land just past whole minutes / hours / days, where the two formatters could round differently.
                 let base = Double(rng.pick([60, 120, 3_600, 7_200, 86_400, 172_800]) * rng.int(1...3))
                 return rng.bool(0.7) ? base + rng.double(0.001...0.999) : rng.double(0.5...(8 * 86_400))
             }
         ) { (d: Double) -> Bool in
-            guard let text = QuotaFormatter.formatCompactCountdown(for: .scheduled(fixedNow.addingTimeInterval(d)), now: fixedNow),
-                  let shown = countdownSeconds(text)
-            else { return false }
-            return Double(shown) >= d
+            let state = QuotaResetState.scheduled(fixedNow.addingTimeInterval(d))
+            guard let text = QuotaFormatter.formatCompactCountdown(for: state, now: fixedNow) else { return false }
+            let main = QuotaFormatter.formatShortCountdown(for: state, now: fixedNow)
+            guard text == main.replacingOccurrences(of: " ", with: "") else { return false }
+            // Below a day the error is under a minute (the reported `3h` for 2h28m was 32 minutes off).
+            guard d < 86_400 else { return true }
+            guard let shown = countdownSeconds(main) else { return false }
+            return d < 60 ? text == "1m" : Double(shown) <= d && d < Double(shown + 60)
         }
     }
 

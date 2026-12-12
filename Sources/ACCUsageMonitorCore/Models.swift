@@ -788,10 +788,10 @@ public enum QuotaFormatter {
     private static let maxSafeIntervalSeconds: Double = 365.0 * 100.0 * 86_400.0
 
     /// Whole seconds of `raw`, truncated by default; `.up` for countdowns that must never show a sooner time.
-    private static func safeDeltaSeconds(_ raw: TimeInterval, rounding: FloatingPointRoundingRule = .towardZero) -> Int? {
+    private static func safeDeltaSeconds(_ raw: TimeInterval) -> Int? {
         guard raw.isFinite else { return nil }
         let clamped = min(max(raw, -maxSafeIntervalSeconds), maxSafeIntervalSeconds)
-        return Int(clamped.rounded(rounding))
+        return Int(clamped.rounded(.towardZero))
     }
 
     public static func formatCountdown(for state: QuotaResetState, now: Date = Date()) -> String {
@@ -865,23 +865,17 @@ public enum QuotaFormatter {
         return formatShortCountdown(for: state, now: now)
     }
 
-    /// BL-019: one-unit countdown for the tightest spots (menu bar strip, mini card), rounded UP so a used-up quota
-    /// never looks like it comes back sooner than it does (`1h 12m` → `2h`, `3d 15h` → `4d`, `45m` stays `45m`).
-    /// The exact time is in the tooltip. Returns nil when there is no countdown to show.
+    /// BL-024: countdown for the tightest spots (menu bar strip, mini card): exactly the main tile's text with the
+    /// space dropped (`45m`, `2h28m`, `3d15h`), so both always show the same number. It replaced BL-019's one-unit,
+    /// rounded-up form (`2h28m` showed as `3h`, up to an hour off). Returns nil when there is no countdown to show.
     public static func formatCompactCountdown(for state: QuotaResetState, now: Date = Date()) -> String? {
-        // Whole seconds rounded up, so a fraction of a second is never dropped from the wait (BL-020, INV-CEIL).
         guard case let .scheduled(date) = state,
               Sanitizer.isValidEpoch(date.timeIntervalSince1970),
-              let delta = safeDeltaSeconds(date.timeIntervalSince(now), rounding: .up)
+              safeDeltaSeconds(date.timeIntervalSince(now)) != nil
         else {
             return nil
         }
-        if delta <= 0 { return "Now" }
-        let minutes = (delta + 59) / 60
-        if minutes < 60 { return "\(max(1, minutes))m" }
-        let hours = (delta + 3_599) / 3_600
-        if hours < 24 { return "\(hours)h" }
-        return "\((delta + 86_399) / 86_400)d"
+        return formatShortCountdown(for: state, now: now).replacingOccurrences(of: " ", with: "")
     }
 
     /// Minute precision only, matching the widget clock (60s while data is under an hour old, 600s after), so the text

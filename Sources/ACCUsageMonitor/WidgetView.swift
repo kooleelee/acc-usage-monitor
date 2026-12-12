@@ -57,6 +57,9 @@ enum CardMetrics {
     static let miniVPad: CGFloat = 11
     static let miniMark: CGFloat = 15
     static let miniCell: CGFloat = 40
+    /// BL-024: a column showing a used-up countdown widens to fit the longest one, `⌛23h59m` (66.5pt measured with SF
+    /// Rounded 13pt bold + the 10pt hourglass); every row widens with it so the columns stay aligned.
+    static let miniWideCell: CGFloat = 68
     static let miniGap: CGFloat = 10
     static let miniRowHeight: CGFloat = 22
     static let miniRowGap: CGFloat = 8
@@ -529,8 +532,9 @@ struct WidgetView: View {
             if active.isEmpty {
                 miniEmptyRow
             } else {
+                let widths = miniColumnWidths
                 ForEach(active, id: \.self) { id in
-                    miniRow(id)
+                    miniRow(id, widths: widths)
                 }
             }
         }
@@ -558,7 +562,23 @@ struct WidgetView: View {
         .help("\(UsageStore.noServiceSelectedText)，已停止全部后台请求")
     }
 
-    private func miniRow(_ id: ProviderID) -> some View {
+    /// BL-024: 两列各自的宽度。某列有格子显示用完倒计时（如 `⌛2h28m`）时整列加宽，各行一起变宽保持对齐；恢复后缩回。
+    private var miniColumnWidths: [CGFloat] {
+        var wide = [false, false]
+        for id in store.enabledProviderOrder {
+            let state = store.state(for: id)
+            let isStale = state.snapshot != nil && state.status.error != nil
+            guard let group = state.snapshot?.groups.first(where: { !$0.windows.isEmpty }) else { continue }
+            for (index, window) in group.windows.prefix(2).enumerated()
+                where window.cellStyle(isStale: isStale).tier == .exhausted
+            {
+                wide[index] = true
+            }
+        }
+        return wide.map { $0 ? CardMetrics.miniWideCell : CardMetrics.miniCell }
+    }
+
+    private func miniRow(_ id: ProviderID, widths: [CGFloat]) -> some View {
         let state = store.state(for: id)
         let isStale = state.snapshot != nil && state.status.error != nil
         let group = state.snapshot?.groups.first(where: { !$0.windows.isEmpty })
@@ -567,29 +587,30 @@ struct WidgetView: View {
 
             if let group {
                 let windows = Array(group.windows.prefix(2))
-                ForEach(windows) { window in
+                ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
                     MiniQuotaCell(
                         groupTitle: group.title,
                         window: window,
                         style: window.cellStyle(isStale: isStale),
                         now: store.now,
-                        colorScheme: colorScheme
+                        colorScheme: colorScheme,
+                        width: widths[index]
                     )
                 }
                 if windows.count == 1 {
-                    Color.clear.frame(width: CardMetrics.miniCell, height: 1)
+                    Color.clear.frame(width: widths[1], height: 1)
                 }
             } else if let error = state.status.error {
-                miniErrorCell(id, error: error, isRetrying: state.isRefreshing)
+                miniErrorCell(id, error: error, isRetrying: state.isRefreshing, width: widths[0] + CardMetrics.miniGap + widths[1])
             } else {
                 // Same spacing as the row, so the layout is unchanged; grouped so VoiceOver reads the service and its
                 // state instead of two dashes (the mark beside it is hidden from VoiceOver, UX-20-01).
                 HStack(spacing: CardMetrics.miniGap) {
-                    ForEach(0..<2, id: \.self) { _ in
+                    ForEach(0..<2, id: \.self) { index in
                         Text("–")
                             .font(.system(size: 15, weight: .semibold, design: .rounded))
                             .foregroundStyle(Color.primary.opacity(0.25))
-                            .frame(width: CardMetrics.miniCell, alignment: .leading)
+                            .frame(width: widths[index], alignment: .leading)
                     }
                 }
                 .help(state.isRefreshing ? "读取中…" : "暂无数据")
@@ -653,7 +674,7 @@ struct WidgetView: View {
 
     /// 极简卡片里没有数据时的异常：按原因显示不同小图标（与标准卡片异常条同一套），
     /// 未登录点一下复制登录命令，其余点一下重试；完整原因在悬停说明里。
-    private func miniErrorCell(_ id: ProviderID, error: ProviderError, isRetrying: Bool) -> some View {
+    private func miniErrorCell(_ id: ProviderID, error: ProviderError, isRetrying: Bool, width: CGFloat) -> some View {
         let loginCommand = error.suggestsLoginCommand ? id.loginHint : nil
         let copied = uiState.copiedLoginProviderID == id
         return Button {
@@ -662,7 +683,7 @@ struct WidgetView: View {
             Image(systemName: copied ? "checkmark.circle.fill" : error.statusSymbolName)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(copied ? Color.green : warningTint)
-                .frame(width: CardMetrics.miniCell * 2 + CardMetrics.miniGap, alignment: .leading)
+                .frame(width: width, alignment: .leading)
                 .opacity(isRetrying ? 0.5 : 1)
                 .contentShape(Rectangle())
         }
@@ -863,6 +884,8 @@ private struct MiniQuotaCell: View {
     let style: QuotaCellStyle
     let now: Date
     let colorScheme: ColorScheme
+    /// 40pt, or `miniWideCell` while this column shows a used-up countdown (BL-024).
+    let width: CGFloat
 
     var body: some View {
         let colors = TileColors.resolve(style, colorScheme)
@@ -908,7 +931,7 @@ private struct MiniQuotaCell: View {
                 }
             }
         }
-        .frame(width: CardMetrics.miniCell, alignment: .leading)
+        .frame(width: width, alignment: .leading)
         .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(groupTitle) \(window.label)")
