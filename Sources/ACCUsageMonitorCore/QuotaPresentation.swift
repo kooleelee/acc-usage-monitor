@@ -107,8 +107,9 @@ public struct MenuBarStripItem: Equatable, Sendable {
 
 @MainActor
 public extension UsageStore {
-    /// 一个服务都没选时横条为空，菜单栏改显示这几个字（ARCH-20-01：文案只在此定义一处）。
-    static let pausedMenuBarText = "已暂停"
+    /// 一个服务都没选时的统一说法（B20-WORDING）：菜单栏横条为空时显示它，菜单、状态行、小组件与悬停提示也都用它。
+    /// 只在此定义一处（ARCH-20-01）。
+    nonisolated static let noServiceSelectedText = "未选择服务"
 
     /// BL-019：菜单栏横条内容，按已启用服务顺序。停用的服务不出现（与停用即零请求语义一致）。
     var menuBarStripItems: [MenuBarStripItem] {

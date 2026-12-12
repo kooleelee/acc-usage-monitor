@@ -400,6 +400,40 @@ struct SafetyAndFormattingTests {
         #expect(!decoded.groups[0].title.contains("\u{202E}"))
         #expect(!decoded.badges[0].text.contains("\u{202E}"))
     }
+
+    @Test("REV-DEAD: a v1.5.4 cache still carrying tintHex / subtitle / ordinaryUsageAllowed loads as before, and saving writes none of them back")
+    func legacyDeadFieldsLoadAndAreDropped() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("accusagemonitor-deadfields-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = UsageCacheStore(directory: dir)
+        store.saveSynchronously(CachedUsageData(snapshots: [:])) // creates the 0700 folder and 0600 file
+        let url = try #require(store.cacheFileURL)
+        let legacy = """
+        {"schemaVersion":2,"savedAt":790000000,"snapshots":["codex",{
+          "providerID":"codex","fetchedAt":790000000,"ordinaryUsageAllowed":true,
+          "badges":[{"id":"codex-plan","text":"Plus","helpText":"Codex 订阅计划：Plus","tintHex":1096065}],
+          "groups":[{"id":"codex-codex","title":"Codex 主额度","shortTitle":"Codex","subtitle":"gpt-5-codex","windows":[
+            {"id":"codex-primary","label":"5小时额度","shortLabel":"5小时","remainingFraction":0.4,"resetState":{"untouched":{}}}
+          ]}]
+        }]}
+        """
+        try Data(legacy.utf8).write(to: url)
+        #expect(chmod(url.path, 0o600) == 0)
+
+        let loaded = try #require(store.load())
+        let snap = try #require(loaded.snapshots[.codex])
+        #expect(snap.badges.map(\.text) == ["Plus"])
+        #expect(snap.groups.map(\.shortTitle) == ["Codex"])
+        #expect(snap.groups.first?.windows.first?.remainingFraction == 0.4)
+
+        store.saveSynchronously(loaded)
+        let rewritten = try String(contentsOf: url, encoding: .utf8)
+        for key in ["tintHex", "subtitle", "ordinaryUsageAllowed"] {
+            #expect(!rewritten.contains(key), "\(key) is still written to the cache")
+        }
+        #expect(store.load() == loaded)
+    }
 }
 
 // MARK: - CLIEnvironment & ProcessRunner Tests
@@ -1384,7 +1418,7 @@ struct MultiProviderMenuBarTests {
         // Disable Antigravity -> 0 providers left (empty state, zero requests on refreshAll/stale check)
         store.setProviderEnabled(.antigravity, enabled: false)
         #expect(store.enabledProviderOrder.isEmpty)
-        #expect(store.stripFiveHourText == "已暂停")
+        #expect(store.stripFiveHourText == "未选择服务")
         #expect(store.headerStatusText == "未选择服务")
         #expect(store.hasAnyError == false)
 
@@ -3294,7 +3328,7 @@ struct LegacyPreferenceMigrationTests {
             "usageMonitor.legacyLaunchAtLoginCleaned": true,
         ]
         let copied = AppPreferences.migrateLegacyPreferences(legacyValues: legacy, into: test.defaults)
-        #expect(copied == 10)
+        #expect(copied == 9)
         #expect(test.defaults.string(forKey: AppPreferences.Keys.pinMode) == "floating")
         #expect(test.defaults.integer(forKey: AppPreferences.Keys.refreshInterval) == 15)
         #expect(test.defaults.object(forKey: AppPreferences.Keys.menuBarPercent) as? Bool == false)
@@ -3302,7 +3336,10 @@ struct LegacyPreferenceMigrationTests {
         #expect(test.defaults.double(forKey: AppPreferences.Keys.anchorX) == 120.5)
         #expect(test.defaults.bool(forKey: AppPreferences.Keys.hasAnchor))
         #expect(test.defaults.string(forKey: AppPreferences.Keys.cardStyle) == "mini")
-        #expect(test.defaults.bool(forKey: AppPreferences.Keys.legacyLaunchAtLoginCleaned))
+        // The old "cleanup done" marker is not carried over: old versions set it after a check that could miss the
+        // leftover launch-at-login entry, so the fixed cleanup runs once more (F-03).
+        #expect(!test.defaults.bool(forKey: AppPreferences.Keys.legacyLaunchAtLoginCleaned))
+        #expect(test.defaults.object(forKey: "accUsageMonitor.legacyLaunchAtLoginCleaned") == nil)
     }
 
     @Test("Never overwrites a new setting, skips unknown keys and odd value types, and runs only once")
@@ -3338,5 +3375,35 @@ struct LegacyPreferenceMigrationTests {
         #expect(AppPreferences.migrateLegacyPreferences(legacyValues: nil, into: test.defaults) == 0)
         #expect(test.defaults.bool(forKey: AppPreferences.Keys.legacyPreferencesMigrated))
         #expect(AppIdentity.legacyBundleIdentifier != AppIdentity.defaultBundleIdentifier)
+    }
+
+    @Test("F-03: the leftover v1.1.0 launch-at-login entry is recognised by its pre-rename program name, nothing else is")
+    func legacyLaunchAgentMatch() {
+        // Exactly what v1.1.0 wrote: label = old app ID, one argument = its executable `…/Contents/MacOS/UsageMonitor`.
+        let v110: [String: Any] = [
+            "Label": "com.koolee.usagemonitor",
+            "ProgramArguments": ["/Applications/AI用量监测.app/Contents/MacOS/UsageMonitor"],
+            "RunAtLoad": true,
+        ]
+        #expect(AppIdentity.isLegacyLaunchAgent(v110))
+
+        // BL-021 regression: the renamed program never had a launch-at-login entry, so its name must not be what
+        // the cleanup looks for (it was, and the real leftover then never matched).
+        var renamed = v110
+        renamed["ProgramArguments"] = ["/Applications/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor"]
+        #expect(!AppIdentity.isLegacyLaunchAgent(renamed))
+
+        var otherLabel = v110
+        otherLabel["Label"] = AppIdentity.defaultBundleIdentifier
+        #expect(!AppIdentity.isLegacyLaunchAgent(otherLabel))
+
+        var extraArgument = v110
+        extraArgument["ProgramArguments"] = ["/Applications/AI用量监测.app/Contents/MacOS/UsageMonitor", "--probe"]
+        #expect(!AppIdentity.isLegacyLaunchAgent(extraArgument))
+
+        var otherProgram = v110
+        otherProgram["ProgramArguments"] = ["/usr/local/bin/somethingUsageMonitor"]
+        #expect(!AppIdentity.isLegacyLaunchAgent(otherProgram))
+        #expect(!AppIdentity.isLegacyLaunchAgent([:]))
     }
 }

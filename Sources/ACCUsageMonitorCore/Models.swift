@@ -38,14 +38,6 @@ public enum ProviderID: String, Codable, CaseIterable, Hashable, Sendable {
         case .antigravity: return "Agy"
         }
     }
-
-    public var accentHex: UInt32 {
-        switch self {
-        case .codex: return 0x10B981
-        case .claudeCode: return 0xC96442
-        case .antigravity: return 0x6366F1
-        }
-    }
 }
 
 public protocol UsageProvider: Sendable {
@@ -75,17 +67,17 @@ public enum QuotaResetState: Codable, Equatable, Sendable {
     }
 }
 
+/// Plan / reset-credit facts about a provider, shown only in the service name's tooltip (BL-019). Caches written by
+/// v1.5.4 and earlier also carry a `tintHex` colour, which is ignored: badges are no longer drawn (REV-DEAD).
 public struct ProviderBadge: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let text: String
     public let helpText: String?
-    public let tintHex: UInt32
 
-    public init(id: String, text: String, helpText: String? = nil, tintHex: UInt32) {
+    public init(id: String, text: String, helpText: String? = nil) {
         self.id = Sanitizer.sanitizeText(id, maxLength: 64)
         self.text = Sanitizer.sanitizeText(text, maxLength: 24)
         self.helpText = helpText.map { Sanitizer.sanitizeText($0, maxLength: 120) }
-        self.tintHex = tintHex
     }
 
     public init(from decoder: Decoder) throws {
@@ -93,12 +85,11 @@ public struct ProviderBadge: Codable, Identifiable, Equatable, Sendable {
         let id = try c.decode(String.self, forKey: .id)
         let text = try c.decode(String.self, forKey: .text)
         let helpText = try c.decodeIfPresent(String.self, forKey: .helpText)
-        let tintHex = try c.decode(UInt32.self, forKey: .tintHex)
-        self.init(id: id, text: text, helpText: helpText, tintHex: tintHex)
+        self.init(id: id, text: text, helpText: helpText)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, helpText, tintHex
+        case id, text, helpText
     }
 }
 
@@ -221,25 +212,24 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// A provider's quota windows. Caches from v1.5.4 and earlier may also carry a never-shown `subtitle` (model slug /
+/// group description), which is ignored (REV-DEAD).
 public struct QuotaGroup: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
     public let shortTitle: String
-    public let subtitle: String?
     public let windows: [QuotaWindow]
 
     public init(
         id: String,
         title: String,
         shortTitle: String? = nil,
-        subtitle: String? = nil,
         windows: [QuotaWindow]
     ) {
         let cleanTitle = Sanitizer.sanitizeText(title, maxLength: 64)
         self.id = Sanitizer.sanitizeText(id, maxLength: 64)
         self.title = cleanTitle
         self.shortTitle = Sanitizer.sanitizeText(shortTitle ?? cleanTitle, maxLength: 24)
-        self.subtitle = subtitle.map { Sanitizer.sanitizeText($0, maxLength: 256) }
         self.windows = Array(windows.prefix(Sanitizer.maxWindowsPerGroup))
     }
 
@@ -248,35 +238,33 @@ public struct QuotaGroup: Codable, Identifiable, Equatable, Sendable {
         let id = try c.decode(String.self, forKey: .id)
         let title = try c.decode(String.self, forKey: .title)
         let shortTitle = try c.decodeIfPresent(String.self, forKey: .shortTitle)
-        let subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
         let windows = try c.decode([QuotaWindow].self, forKey: .windows)
-        self.init(id: id, title: title, shortTitle: shortTitle, subtitle: subtitle, windows: windows)
+        self.init(id: id, title: title, shortTitle: shortTitle, windows: windows)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, shortTitle, subtitle, windows
+        case id, title, shortTitle, windows
     }
 }
 
+/// One successful reading of a provider. Caches from v1.5.4 and earlier may also carry Codex's never-shown
+/// `ordinaryUsageAllowed`, which is ignored (REV-DEAD).
 public struct ProviderSnapshot: Codable, Equatable, Sendable {
     public let providerID: ProviderID
     public let badges: [ProviderBadge]
     public let groups: [QuotaGroup]
     public let fetchedAt: Date
-    public let ordinaryUsageAllowed: Bool?
 
     public init(
         providerID: ProviderID,
         badges: [ProviderBadge] = [],
         groups: [QuotaGroup],
-        fetchedAt: Date = Date(),
-        ordinaryUsageAllowed: Bool? = nil
+        fetchedAt: Date = Date()
     ) {
         self.providerID = providerID
         self.badges = Array(badges.prefix(6))
         self.groups = Array(groups.prefix(Sanitizer.maxGroupsPerProvider))
         self.fetchedAt = fetchedAt
-        self.ordinaryUsageAllowed = ordinaryUsageAllowed
     }
 
     public init(from decoder: Decoder) throws {
@@ -285,18 +273,11 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         let badges = try c.decodeIfPresent([ProviderBadge].self, forKey: .badges) ?? []
         let groups = try c.decode([QuotaGroup].self, forKey: .groups)
         let fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
-        let ordinaryUsageAllowed = try c.decodeIfPresent(Bool.self, forKey: .ordinaryUsageAllowed)
-        self.init(
-            providerID: providerID,
-            badges: badges,
-            groups: groups,
-            fetchedAt: fetchedAt,
-            ordinaryUsageAllowed: ordinaryUsageAllowed
-        )
+        self.init(providerID: providerID, badges: badges, groups: groups, fetchedAt: fetchedAt)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case providerID, badges, groups, fetchedAt, ordinaryUsageAllowed
+        case providerID, badges, groups, fetchedAt
     }
 }
 
@@ -347,7 +328,7 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { userMessage }
 
     /// `userMessage` led by the service name, unless the message already names it anywhere (C-07):
-    /// avoids "Claude Code：…Claude Code…" in the menu bar and the widget footer tooltip alike.
+    /// avoids "Claude Code：…Claude Code…" in the menu bar and the widget tooltips alike.
     public var messageWithProviderName: String {
         userMessage.contains(provider.displayName) ? userMessage : "\(provider.displayName)：\(userMessage)"
     }
@@ -493,6 +474,18 @@ public enum AppIdentity {
     public static let defaultBundleIdentifier = "com.koolee.accusagemonitor"
     /// BL-021：改名前（v1.5.1 及更早）的应用 ID，只用于一次性设置搬家与 v1.1.0 开机自启残留清理。
     public static let legacyBundleIdentifier = "com.koolee.usagemonitor"
+    /// 改名前的可执行文件名：v1.1.0 登记的开机自启指向 `…/Contents/MacOS/UsageMonitor`，不是改名后的 `ACCUsageMonitor`。
+    public static let legacyExecutableName = "UsageMonitor"
+
+    /// F-03：`~/Library/LaunchAgents` 里的 plist 是否正是 v1.1.0「开机自启」登记的那一份（标签是旧应用 ID、
+    /// 只运行旧可执行文件）。BL-021 改名时这里曾被误改成新程序名，导致残留永远匹配不上。
+    public static func isLegacyLaunchAgent(_ plist: [String: Any]) -> Bool {
+        guard (plist["Label"] as? String) == legacyBundleIdentifier,
+              let args = plist["ProgramArguments"] as? [String],
+              args.count == 1
+        else { return false }
+        return args[0].hasSuffix("/Contents/MacOS/\(legacyExecutableName)")
+    }
 }
 
 // MARK: - Widget Preferences Types
@@ -891,7 +884,8 @@ public enum QuotaFormatter {
         return "\((delta + 86_399) / 86_400)d"
     }
 
-    /// Aligns with 30s clock timer cadence so users never see frozen second counts (R2-27).
+    /// Minute precision only, matching the widget clock (60s while data is under an hour old, 600s after), so the text
+    /// never shows a seconds count that freezes between ticks (R2-27).
     public static func formatRelativeUpdated(_ date: Date?, now: Date = Date()) -> String {
         guard let date,
               Sanitizer.isValidEpoch(date.timeIntervalSince1970),

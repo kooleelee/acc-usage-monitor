@@ -328,7 +328,7 @@ struct WidgetView: View {
 
     private var standardEmptyRow: some View {
         HStack(spacing: 8) {
-            Text("未选择监控服务")
+            Text(UsageStore.noServiceSelectedText)
                 .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -542,7 +542,8 @@ struct WidgetView: View {
         } action: { size in
             onContentSizeChanged(size)
         }
-        .help(store.headerStatusText)
+        // B20-MINIHELP: no card-wide tooltip here, it hid every cell's own (reset time, error, plan). Each service's
+        // "updated X ago" now sits in its icon's tooltip instead.
     }
 
     private var miniEmptyRow: some View {
@@ -554,7 +555,7 @@ struct WidgetView: View {
             enableAllButton
         }
         .frame(height: CardMetrics.miniRowHeight + 6)
-        .help("未选择监控服务，已停止全部后台请求")
+        .help("\(UsageStore.noServiceSelectedText)，已停止全部后台请求")
     }
 
     private func miniRow(_ id: ProviderID) -> some View {
@@ -562,8 +563,7 @@ struct WidgetView: View {
         let isStale = state.snapshot != nil && state.status.error != nil
         let group = state.snapshot?.groups.first(where: { !$0.windows.isEmpty })
         return HStack(spacing: CardMetrics.miniGap) {
-            ProviderMark(provider: id, size: CardMetrics.miniMark)
-                .help(providerHelp(id, state: state))
+            miniMark(id, state: state)
 
             if let group {
                 let windows = Array(group.windows.prefix(2))
@@ -601,23 +601,65 @@ struct WidgetView: View {
         .frame(height: CardMetrics.miniRowHeight)
     }
 
-    /// 极简卡片里的异常：未登录点一下复制登录命令，其余点一下重试；完整原因在悬停说明里。
+    /// 极简卡片里出错时点一下做什么：未登录复制登录命令，其余重试（正在重试时不重复发起）。
+    private func miniErrorAction(_ id: ProviderID, loginCommand: String?, isRetrying: Bool) {
+        if let loginCommand {
+            onCopyLoginCommand(id, loginCommand)
+        } else if !isRetrying {
+            onRefreshProvider(id)
+        }
+    }
+
+    private func miniActionHint(loginCommand: String?, isRetrying: Bool) -> String {
+        if let loginCommand { return "点击复制登录命令：\(loginCommand)" }
+        return isRetrying ? "正在重试…" : "点击重试"
+    }
+
+    /// 极简卡片的服务图标。B19-MINI：有旧数据但刷新失败时，图标右下角挂一个小 ⚠（不占位置、不改布局），
+    /// 点图标即重试（未登录时复制登录命令），悬停说明写原因；其余情况悬停说明给出套餐与这家多久前更新。
+    @ViewBuilder
+    private func miniMark(_ id: ProviderID, state: ProviderRuntimeState) -> some View {
+        let mark = ProviderMark(provider: id, size: CardMetrics.miniMark)
+        if let snapshot = state.snapshot, let error = state.status.error {
+            let loginCommand = error.suggestsLoginCommand ? id.loginHint : nil
+            let copied = uiState.copiedLoginProviderID == id
+            let age = QuotaFormatter.formatRelativeUpdated(snapshot.fetchedAt, now: store.now)
+            let actionHint = miniActionHint(loginCommand: loginCommand, isRetrying: state.isRefreshing)
+            Button {
+                miniErrorAction(id, loginCommand: loginCommand, isRetrying: state.isRefreshing)
+            } label: {
+                mark
+                    .overlay(alignment: .bottomTrailing) {
+                        MiniWarningBadge(copied: copied, tint: warningTint, colorScheme: colorScheme)
+                            .opacity(state.isRefreshing ? 0.5 : 1)
+                            .offset(x: 4, y: 3)
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(providerHelp(id, state: state) + "\n" + errorTooltip(
+                for: error,
+                actionHint: "显示的是旧数据（\(age)），\(actionHint)"
+            ))
+            .accessibilityLabel("\(id.displayName) \(error.shortStatusTitle)，显示的是旧数据")
+            .accessibilityHint(loginCommand != nil ? "复制登录命令" : "重试刷新")
+        } else {
+            let status: String? = state.isRefreshing
+                ? "刷新中…"
+                : state.snapshot.map { QuotaFormatter.formatRelativeUpdated($0.fetchedAt, now: store.now) }
+            mark.help([providerHelp(id, state: state), status].compactMap { $0 }.joined(separator: "\n"))
+        }
+    }
+
+    /// 极简卡片里没有数据时的异常：按原因显示不同小图标（与标准卡片异常条同一套），
+    /// 未登录点一下复制登录命令，其余点一下重试；完整原因在悬停说明里。
     private func miniErrorCell(_ id: ProviderID, error: ProviderError, isRetrying: Bool) -> some View {
         let loginCommand = error.suggestsLoginCommand ? id.loginHint : nil
         let copied = uiState.copiedLoginProviderID == id
-        let symbol: String = {
-            if copied { return "checkmark.circle.fill" }
-            if loginCommand != nil { return "person.crop.circle.badge.exclamationmark" }
-            return "exclamationmark.triangle.fill"
-        }()
         return Button {
-            if let loginCommand {
-                onCopyLoginCommand(id, loginCommand)
-            } else if !isRetrying {
-                onRefreshProvider(id)
-            }
+            miniErrorAction(id, loginCommand: loginCommand, isRetrying: isRetrying)
         } label: {
-            Image(systemName: symbol)
+            Image(systemName: copied ? "checkmark.circle.fill" : error.statusSymbolName)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(copied ? Color.green : warningTint)
                 .frame(width: CardMetrics.miniCell * 2 + CardMetrics.miniGap, alignment: .leading)
@@ -625,11 +667,9 @@ struct WidgetView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(errorTooltip(
-            for: error,
-            actionHint: loginCommand.map { "点击复制登录命令：\($0)" } ?? "点击重试"
-        ))
-        .accessibilityLabel(loginCommand != nil ? "\(id.displayName) 未登录，点击复制登录命令" : "\(id.displayName) 读取失败，点击重试")
+        .help(errorTooltip(for: error, actionHint: miniActionHint(loginCommand: loginCommand, isRetrying: isRetrying)))
+        .accessibilityLabel("\(id.displayName) \(error.shortStatusTitle)")
+        .accessibilityHint(loginCommand != nil ? "复制登录命令" : "重试刷新")
     }
 
     // MARK: - Context Menu (Shared by Right-Click & "···")
@@ -876,6 +916,55 @@ private struct MiniQuotaCell: View {
     }
 }
 
+// MARK: - Error Labels & Mini Warning Badge
+
+/// 异常的两三字短标题与小图标：标准卡片的异常条、极简卡片的异常格与 ⚠ 角标共用一套（B19-MINI：未安装 / 网络 /
+/// 超时 / 暂停不再共用一个 ⚠）。
+private extension ProviderError {
+    var shortStatusTitle: String {
+        switch kind {
+        case .authRequired: return "未登录"
+        case .cliNotFound: return "未安装"
+        case .timeout: return "查询超时"
+        case .networkFailure: return "网络异常"
+        case .outputLimitExceeded: return "响应超限"
+        case .invalidResponse: return "解析异常"
+        case .processFailed, .cancelled: return "读取失败"
+        case .paused: return "已暂停"
+        }
+    }
+
+    var statusSymbolName: String {
+        switch kind {
+        case .authRequired: return "person.crop.circle.badge.exclamationmark"
+        case .cliNotFound: return "shippingbox"
+        case .networkFailure, .timeout: return "wifi.exclamationmark"
+        case .paused: return "pause.circle"
+        default: return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+/// 极简卡片服务图标右下角的小角标（B19-MINI）：刷新失败、显示旧数据时是 ⚠，复制登录命令后短暂变成绿色对勾。
+/// 垫一个与卡片底色相近的小圆，让角标压在彩色图标上也看得清。
+private struct MiniWarningBadge: View {
+    let copied: Bool
+    let tint: Color
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(colorScheme == .dark ? Color(hex: 0x0B0E17) : Color(hex: 0xF4F7FB))
+            Image(systemName: copied ? "checkmark" : "exclamationmark.triangle.fill")
+                .font(.system(size: copied ? 6.5 : 7, weight: .bold))
+                .foregroundStyle(copied ? Color.green : tint)
+        }
+        .frame(width: 11, height: 11)
+        .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Inline Error Tile
 
 /// 没有数据时占满两列的异常条：图标 + 两三个字的原因 + 图标按钮（复制登录命令 / 重试），完整原因在悬停说明里。
@@ -895,42 +984,19 @@ private struct InlineErrorTile: View {
         colorScheme == .light ? Color(hex: 0xB45309) : Color(hex: 0xF59E0B)
     }
 
-    private var shortStatusTitle: String {
-        switch error.kind {
-        case .authRequired: return "未登录"
-        case .cliNotFound: return "未安装"
-        case .timeout: return "查询超时"
-        case .networkFailure: return "网络异常"
-        case .outputLimitExceeded: return "响应超限"
-        case .invalidResponse: return "解析异常"
-        case .processFailed, .cancelled: return "读取失败"
-        case .paused: return "已暂停"
-        }
-    }
-
-    private var statusSymbol: String {
-        switch error.kind {
-        case .authRequired: return "person.crop.circle.badge.exclamationmark"
-        case .cliNotFound: return "shippingbox"
-        case .networkFailure, .timeout: return "wifi.exclamationmark"
-        case .paused: return "pause.circle"
-        default: return "exclamationmark.triangle.fill"
-        }
-    }
-
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: statusSymbol)
+            Image(systemName: error.statusSymbolName)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(warningColor)
                 .accessibilityHidden(true)
 
-            Text(shortStatusTitle)
+            Text(error.shortStatusTitle)
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(warningColor)
                 .lineLimit(1)
                 .fixedSize()
-                .accessibilityLabel("\(shortStatusTitle)：\(error.messageWithProviderName)")
+                .accessibilityLabel("\(error.shortStatusTitle)：\(error.messageWithProviderName)")
 
             Spacer(minLength: 4)
 

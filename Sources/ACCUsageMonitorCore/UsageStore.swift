@@ -177,12 +177,12 @@ public final class UsageStore {
         return dates.min()
     }
 
-    /// Status line shared by the menu header and the widget footer (BL-016): relative "updated X ago" time, led by
+    /// Status line shared by the menu header and the widget tooltips (BL-016): relative "updated X ago" time, led by
     /// which service failed when only some did.
     public var headerStatusText: String {
         let enabled = enabledProviderOrder
         if enabled.isEmpty {
-            return "未选择服务"
+            return Self.noServiceSelectedText
         }
         if isAnyRefreshing {
             return "刷新中…"
@@ -474,7 +474,7 @@ public final class UsageStore {
 
     /// Computes the widget clock interval from what is on screen:
     /// - `nil`: nothing time-based shown (no snapshot, no active `.scheduled` window) -> 0 wakeups.
-    /// - `60s`: a reset < 24h away (1-minute tile precision), or data updated < 1h ago ("X分钟前" footer, BL-016).
+    /// - `60s`: a reset < 24h away (1-minute tile precision), or data updated < 1h ago ("X分钟前" on hover, BL-016).
     /// - `600s`: otherwise (only hours change: resets >= 24h away, "X小时前").
     /// A 10s / 60s tolerance lets the system coalesce wakeups.
     public var desiredClockIntervalSeconds: TimeInterval? {

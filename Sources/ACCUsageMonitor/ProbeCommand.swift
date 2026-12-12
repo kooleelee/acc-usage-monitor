@@ -33,7 +33,7 @@ enum ProbeCommand {
             }
 
             if activeProviders.isEmpty {
-                print("[INFO] 当前未启用任何监控服务（可在应用菜单「监控服务」中勾选）")
+                print("[INFO] \(UsageStore.noServiceSelectedText)（可在应用菜单「监控服务」中勾选）")
                 exitCodeBox.set(0)
                 semaphore.signal()
                 return

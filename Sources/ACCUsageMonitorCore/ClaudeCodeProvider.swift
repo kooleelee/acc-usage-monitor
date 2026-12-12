@@ -580,8 +580,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "claude-plan",
                     text: plan,
-                    helpText: "Claude Code 订阅计划：\(plan)",
-                    tintHex: ProviderID.claudeCode.accentHex
+                    helpText: "Claude Code 订阅计划：\(plan)"
                 )
             )
         }
@@ -593,8 +592,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "claude-extra-usage",
                     text: "超额中",
-                    helpText: "Claude Code 当前正在使用超额按量计费",
-                    tintHex: 0x0EA5E9
+                    helpText: "Claude Code 当前正在使用超额按量计费"
                 )
             )
         }
@@ -619,8 +617,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             return ProviderBadge(
                 id: "claude-tier-multiplier",
                 text: "\(factor)×",
-                helpText: "Claude 订阅额度倍率：\(factor)×",
-                tintHex: 0x0EA5E9
+                helpText: "Claude 订阅额度倍率：\(factor)×"
             )
         }
         return nil

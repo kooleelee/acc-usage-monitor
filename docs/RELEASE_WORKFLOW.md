@@ -21,17 +21,17 @@
 ### 分支命名
 - `main`：始终保持「可编译、全单测通过、已通过审计封板」的可发布状态。
 - 功能开发：`feat/<简短名称>`（如 `feat/cursor-provider`）
-- 缺陷修复：`fix/<简短名称>`（如 `fix/compact-truncation`）
+- 缺陷修复：`fix/<简短名称>`（如 `fix/countdown-truncation`）
 - 性能优化：`perf/<简短名称>`（如 `perf/idle-wakeups`）
 
 ### 提交信息（Conventional Commits）
 ```text
 feat: 新增 Cursor 额度监测数据源
-fix: 修复紧凑视图百分比数字截断
+fix: 修复附加周额度格倒计时截断
 perf: 优化后台倒计时定时器唤醒频率
 security: 补齐 x-api-key 嵌套转义脱敏规则
-test: 补充 ClaudeCodeProvider 生产 HTTP 路径单测
-docs: 更新 SWARM_AUDIT_PROMPT 至 V3
+test: 补充 ClaudeCodeProvider /usage 解析单测
+docs: 更新审计规范
 chore(release): v1.2.0
 ```
 
@@ -78,10 +78,7 @@ TMPDIR=/tmp ./scripts/acceptance.sh   # 单测 + 编译签名 + --probe + 重启
 # 正式发布（自动更新 VERSION & Info.plist -> 全量单测/构建/签名 -> 提交 -> 打 vX.Y.Z Tag）
 ./scripts/release.sh minor
 ```
-若已配置远端仓库，可手动推送：
-```bash
-git push origin main --follow-tags
-```
+脚本不会推送。**不要把本地仓库推送到 GitHub**：`v1.1.0`、`v1.2.0` 的历史提交含已删除的读取 Claude 凭证代码（`BL-009`），公开仓库只接收当前代码快照，做法见 [`AGENT_PLAYBOOK.md`](AGENT_PLAYBOOK.md) 第四节第 6 步（仅在用户明确要求时执行）。
 
 ---
 
@@ -89,10 +86,11 @@ git push origin main --follow-tags
 
 - **查看历史版本**：`git tag -l -n1`
 - **对比任意两版源码改动**：`git diff v1.1.0..HEAD --stat`
-- **紧急回滚并重建旧版 `.app`**：
+- **紧急回滚并重建旧版 `.app`**（以 `v1.5.3` 为例；不要回到 `v1.2.0` 及更早，那些版本还会直接读取 Claude 凭证，见 `BL-009`）：
   ```bash
-  git checkout v1.1.0
+  git checkout v1.5.3
   TMPDIR=/tmp ./scripts/build_app.sh
   open dist/ACC用量监测.app
   ```
+  `v1.5.1` 及更早的标签构建出的是旧名 `dist/AI用量监测.app`（旧应用 ID），与新版各有一把单实例锁、各存一份设置：先从菜单栏「退出」当前的 ACC 用量监测，再打开旧应用；回到新版前同样先退出旧应用，否则两个小组件会同时运行。
 - 回滚验证完成后切回主干：`git checkout main`

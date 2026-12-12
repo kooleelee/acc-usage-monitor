@@ -103,6 +103,20 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     exit 0
 fi
 
+# 构建或打包失败时把版本号改回去：工作区在上面已确认是干净的，这样修好后可以直接重跑本脚本。
+RELEASE_COMMITTED=0
+restore_version_files() {
+    if [[ "$RELEASE_COMMITTED" -eq 0 ]]; then
+        # 从 HEAD 取回（同时清掉暂存区），提交前一步失败时文件可能已被 git add。
+        if git -C "$ROOT_DIR" checkout HEAD -- VERSION Resources/Info.plist 2>/dev/null; then
+            echo "发布未完成：已把 VERSION 与 Resources/Info.plist 恢复为发布前的状态" >&2
+        else
+            echo "发布未完成，且未能自动恢复：请运行 git checkout HEAD -- VERSION Resources/Info.plist" >&2
+        fi
+    fi
+}
+trap restore_version_files EXIT
+
 printf '%s\n' "$NEW_VERSION" > "$VERSION_FILE"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $NEW_VERSION" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEXT_BUILD" "$INFO_PLIST"
@@ -120,10 +134,11 @@ ZIP_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
 echo "==> 提交发布版本号并打 Tag $TAG_NAME..."
 git -C "$ROOT_DIR" add VERSION Resources/Info.plist
 git -C "$ROOT_DIR" commit -m "chore(release): v${NEW_VERSION}"
+RELEASE_COMMITTED=1
 git -C "$ROOT_DIR" tag -a "$TAG_NAME" -m "Release ${TAG_NAME}"
 
 echo "==> 发布完成：$TAG_NAME (Build $NEXT_BUILD)"
 echo "    产物路径：$ROOT_DIR/dist/ACC用量监测.app"
 echo "    分发压缩包：$ZIP_PATH"
 echo "    SHA-256：$ZIP_SHA256"
-echo "    如需推送远端：git push origin main --follow-tags"
+echo "    同步到 GitHub：不要推送本地历史（旧提交含已删除的凭证读取代码，BL-009），按 docs/AGENT_PLAYBOOK.md 第四节第 6 步上传当前代码快照"

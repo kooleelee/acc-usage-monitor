@@ -90,8 +90,9 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
         if (st.st_mode & 0o077) != 0 {
             if createIfMissing {
                 guard fchmod(dirFD, 0o700) == 0 else {
+                    let failure = errno // read before close() can overwrite it (os.Logger also reads lazily)
                     Darwin.close(dirFD)
-                    Self.logger.warning("Failed tightening cache directory permissions to 0700 (errno \(errno))")
+                    Self.logger.warning("Failed tightening cache directory permissions to 0700 (errno \(failure))")
                     return nil
                 }
             } else {
@@ -169,8 +170,7 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
                         providerID: snap.providerID,
                         badges: snap.badges,
                         groups: snap.groups,
-                        fetchedAt: Date.distantPast,
-                        ordinaryUsageAllowed: snap.ordinaryUsageAllowed
+                        fetchedAt: Date.distantPast
                     )
                 }
             }
@@ -212,7 +212,8 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
         let tempName = ".cache-\(UUID().uuidString).tmp"
         let fd = Darwin.openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
-            Self.logger.error("Failed to open temp cache file (errno \(errno))")
+            let failure = errno // os.Logger evaluates its arguments lazily
+            Self.logger.error("Failed to open temp cache file (errno \(failure))")
             return
         }
 
@@ -239,8 +240,9 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
         }
 
         if Darwin.renameat(dirFD, tempName, dirFD, Self.cacheFileName) != 0 {
+            let failure = errno // read before unlinkat() can overwrite it
             _ = Darwin.unlinkat(dirFD, tempName, 0)
-            Self.logger.error("Failed renaming temp cache file (errno \(errno))")
+            Self.logger.error("Failed renaming temp cache file (errno \(failure))")
         }
     }
 }

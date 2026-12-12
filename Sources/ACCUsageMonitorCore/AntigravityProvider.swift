@@ -200,7 +200,6 @@ public struct AntigravityProvider: UsageProvider, Sendable {
                 id: "agy-group-\(index)-\(Sanitizer.sanitizeText(group.name, maxLength: 32))",
                 title: displayName,
                 shortTitle: shortName,
-                subtitle: cleanModelDescription(group.description),
                 windows: windows
             )
         }.prefix(1))
@@ -224,8 +223,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "agy-plan",
                     text: plan,
-                    helpText: "Antigravity 订阅计划：\(plan)",
-                    tintHex: ProviderID.antigravity.accentHex
+                    helpText: "Antigravity 订阅计划：\(plan)"
                 )
             )
         }
@@ -241,8 +239,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "agy-reset-credits",
                     text: "↻×\(resetCredits)",
-                    helpText: "可用免费额度重置次数：\(resetCredits)",
-                    tintHex: 0x0EA5E9
+                    helpText: "可用免费额度重置次数：\(resetCredits)"
                 )
             )
         }
@@ -395,8 +392,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
             providerID: snapshot.providerID,
             badges: snapshot.badges,
             groups: [primary],
-            fetchedAt: snapshot.fetchedAt,
-            ordinaryUsageAllowed: snapshot.ordinaryUsageAllowed
+            fetchedAt: snapshot.fetchedAt
         )
     }
 
@@ -464,11 +460,6 @@ public struct AntigravityProvider: UsageProvider, Sendable {
         return bytes[5] == 0x20 || bytes[5] == 0x09
     }
 
-    private static func cleanModelDescription(_ desc: String?) -> String? {
-        guard let desc, !desc.isEmpty else { return nil }
-        return desc.replacingOccurrences(of: "Models within this group: ", with: "")
-    }
-
     static func parseResetTime(_ raw: String?, remainingFraction: Double) -> QuotaResetState {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return QuotaWindow.resetState(epoch: nil, remainingFraction: remainingFraction)
@@ -511,7 +502,6 @@ private struct AgyCommand: Decodable {
 }
 
 private struct AgyUsageData: Decodable {
-    let description: String?
     let plan: String?
     let tier: String?
     let subscriptionTier: String?
@@ -520,7 +510,6 @@ private struct AgyUsageData: Decodable {
     let groups: [AgyGroup]?
 
     enum CodingKeys: String, CodingKey {
-        case description
         case plan
         case tier
         case subscriptionTier = "subscription_tier"
@@ -532,14 +521,12 @@ private struct AgyUsageData: Decodable {
 
 private struct AgyGroup: Decodable {
     let name: String
-    let description: String?
     let buckets: [AgyBucket]
 }
 
 private struct AgyBucket: Decodable {
     let id: String
     let name: String?
-    let description: String?
     let window: String?
     let remainingFraction: Double
     let resetTime: String?
@@ -547,7 +534,6 @@ private struct AgyBucket: Decodable {
     enum CodingKeys: String, CodingKey {
         case id
         case name
-        case description
         case window
         case remainingFraction = "remaining_fraction"
         case resetTime = "reset_time"

@@ -258,10 +258,10 @@ extension ProviderSnapshot {
 
 extension UsageStore {
     /// The menu bar strip's 5-hour cells as one line, e.g. `Codex 45% · Claude ! · Agy 90%!` (`!` after a number:
-    /// stale data; alone: failed with no data; `--`: no 5-hour window; `…`: loading), or `已暂停` with nothing selected.
+    /// stale data; alone: failed with no data; `--`: no 5-hour window; `…`: loading), or `未选择服务` with nothing selected.
     @MainActor var stripFiveHourText: String {
         let items = menuBarStripItems
-        guard !items.isEmpty else { return UsageStore.pausedMenuBarText }
+        guard !items.isEmpty else { return UsageStore.noServiceSelectedText }
         return items.map { item -> String in
             let prefix = item.provider.menuBarPrefix
             switch item.content {

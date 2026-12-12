@@ -460,8 +460,7 @@ public struct CodexProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "codex-plan",
                     text: plan,
-                    helpText: "Codex 订阅计划：\(plan)",
-                    tintHex: ProviderID.codex.accentHex
+                    helpText: "Codex 订阅计划：\(plan)"
                 )
             )
         }
@@ -471,8 +470,7 @@ public struct CodexProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "codex-reset-credits",
                     text: "↻×\(resetCredits)",
-                    helpText: "可用免费额度重置次数：\(resetCredits)",
-                    tintHex: 0x0EA5E9
+                    helpText: "可用免费额度重置次数：\(resetCredits)"
                 )
             )
         }
@@ -520,7 +518,6 @@ public struct CodexProvider: UsageProvider, Sendable {
                     id: "codex-\(key)",
                     title: title,
                     shortTitle: shortTitle,
-                    subtitle: snap.normalModelSlug,
                     windows: windows
                 )
             )
@@ -538,8 +535,7 @@ public struct CodexProvider: UsageProvider, Sendable {
             providerID: .codex,
             badges: badges,
             groups: groups,
-            fetchedAt: now,
-            ordinaryUsageAllowed: result.ordinaryUsageAllowed
+            fetchedAt: now
         )
     }
 
@@ -674,7 +670,6 @@ private struct JSONRPCRateLimitsResponse: Decodable {
 }
 
 struct CodexRateLimitsResult: Decodable {
-    let ordinaryUsageAllowed: Bool?
     let rateLimits: CodexRateLimitSnapshotDTO?
     let rateLimitsByLimitId: [String: CodexRateLimitSnapshotDTO]?
     let rateLimitResetCredits: CodexResetCreditsSummaryDTO?
@@ -687,7 +682,6 @@ struct CodexResetCreditsSummaryDTO: Decodable {
 struct CodexRateLimitSnapshotDTO: Decodable {
     let limitId: String?
     let limitName: String?
-    let normalModelSlug: String?
     let planType: String?
     let primary: CodexRateLimitWindowDTO?
     let secondary: CodexRateLimitWindowDTO?

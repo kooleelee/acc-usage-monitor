@@ -495,11 +495,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.imagePosition = .noImage
             button.attributedTitle = MenuBarStripRenderer.attributedString(for: items)
         } else if showPercent {
-            // No service selected: the strip is empty, so say the monitor is paused.
+            // No service selected: the strip is empty, so say so in the shared wording (B20-WORDING).
             button.image = statusBarIcon
             button.imagePosition = statusBarIcon != nil ? .imageLeading : .noImage
             button.attributedTitle = NSAttributedString(
-                string: (statusBarIcon != nil ? " " : "") + UsageStore.pausedMenuBarText,
+                string: (statusBarIcon != nil ? " " : "") + UsageStore.noServiceSelectedText,
                 attributes: [.font: statusBarFont]
             )
         } else if statusBarIcon != nil {
@@ -521,7 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 菜单栏悬停说明：每个服务一行，写全服务名与两个额度（横条里只有图标和数字）。
     private var statusItemTooltip: String {
         let enabled = store.enabledProviderOrder
-        guard !enabled.isEmpty else { return "ACC 用量监测：未选择监控服务" }
+        guard !enabled.isEmpty else { return "ACC 用量监测：\(UsageStore.noServiceSelectedText)" }
         let lines = enabled.map { id -> String in
             let st = store.state(for: id)
             guard let group = st.snapshot?.groups.first(where: { !$0.windows.isEmpty }) else {
@@ -586,7 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func buildStatusMenuInfoItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
         if store.enabledProviderOrder.isEmpty {
-            let emptyItem = NSMenuItem(title: "  未选择监控服务（可在下方「监控服务」勾选）", action: nil, keyEquivalent: "")
+            let emptyItem = NSMenuItem(title: "  \(UsageStore.noServiceSelectedText)（可在下方「监控服务」勾选）", action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
             items.append(emptyItem)
         } else {

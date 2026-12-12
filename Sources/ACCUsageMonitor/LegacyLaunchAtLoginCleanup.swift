@@ -1,17 +1,19 @@
 import Foundation
 import Darwin
-import Security
-import ServiceManagement
 import os
 import ACCUsageMonitorCore
 
 /// F-03: v1.1.0 offered "开机自启" (SMAppService for team-signed builds, a `~/Library/LaunchAgents/<bundleID>.plist`
 /// with `RunAtLoad` for ad-hoc builds). The option was removed in v1.2.0, so users who enabled it could no longer
-/// turn it off from the app. This one-time, idempotent migration removes that leftover registration.
+/// turn it off from the app. This one-time, idempotent migration removes that leftover LaunchAgent.
+///
+/// An SMAppService registration belongs to the old app ID (BL-021), which `SMAppService.mainApp` of this renamed app
+/// cannot see, so only the LaunchAgent plist is handled here.
 ///
 /// Guardrails: never calls `launchctl bootout/remove/disable` (would kill this process or leave a persistent
 /// override); only unlinks via a pinned `O_DIRECTORY | O_NOFOLLOW` dir fd after verifying owner, type, size
-/// and that the plist's `Label` is ours; keeps compatibility with the standard 0755 LaunchAgents dir.
+/// and that the plist is the one v1.1.0 wrote (`AppIdentity.isLegacyLaunchAgent`); keeps compatibility with the
+/// standard 0755 LaunchAgents dir.
 enum LegacyLaunchAtLoginCleanup {
     private static let doneKey = AppPreferences.Keys.legacyLaunchAtLoginCleaned
     private static let maxPlistBytes: Int64 = 16_384
@@ -21,30 +23,9 @@ enum LegacyLaunchAtLoginCleanup {
         guard !UserDefaults.standard.bool(forKey: doneKey) else { return }
         DispatchQueue.global(qos: .utility).async {
             // v1.1.0 registered the LaunchAgent under the pre-rename app ID (BL-021).
-            let label = AppIdentity.legacyBundleIdentifier
-            if hasTeamCodeSignature, SMAppService.mainApp.status == .enabled {
-                do {
-                    try SMAppService.mainApp.unregister()
-                } catch {
-                    logger.error("SMAppService unregister failed (code \((error as NSError).code))")
-                }
-            }
-            removeLegacyLaunchAgent(label: label)
+            removeLegacyLaunchAgent(label: AppIdentity.legacyBundleIdentifier)
             UserDefaults.standard.set(true, forKey: doneKey)
         }
-    }
-
-    private static var hasTeamCodeSignature: Bool {
-        var code: SecCode?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return false }
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return false }
-        var infoCF: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-              let info = infoCF as? [String: Any],
-              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String
-        else { return false }
-        return !teamID.isEmpty
     }
 
     private static func removeLegacyLaunchAgent(label: String) {
@@ -86,16 +67,15 @@ enum LegacyLaunchAtLoginCleanup {
                 data.append(contentsOf: buf[0..<n])
             }
             if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-               (plist["Label"] as? String) == label,
-               let args = plist["ProgramArguments"] as? [String],
-               args.count == 1,
-               args[0].hasSuffix("/Contents/MacOS/ACCUsageMonitor") {
+               AppIdentity.isLegacyLaunchAgent(plist) {
                 isOurs = true
             }
         }
         guard isOurs else { return }
-        if Darwin.unlinkat(dirFD, fileName, 0) != 0 && errno != ENOENT {
-            logger.error("Failed to remove legacy LaunchAgent plist (errno \(errno))")
+        let removed = Darwin.unlinkat(dirFD, fileName, 0) == 0
+        let failure = errno // read now: os.Logger evaluates its arguments lazily
+        if !removed && failure != ENOENT {
+            logger.error("Failed to remove legacy LaunchAgent plist (errno \(failure))")
         } else {
             logger.info("Removed legacy launch-at-login LaunchAgent")
         }

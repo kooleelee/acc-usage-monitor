@@ -625,7 +625,7 @@ struct StatePropertyTests {
             else { return false }
             guard decoded.groups.count == min(groups, 16), decoded.badges.count == min(badges, 6) else { return false }
             for g in decoded.groups {
-                guard g.windows.count == min(windows, 8), g.title.count <= 64, (g.subtitle?.count ?? 0) <= 256 else { return false }
+                guard g.windows.count == min(windows, 8), g.title.count <= 64 else { return false }
                 for w in g.windows where w.label.count > 48 || w.shortLabel.count > 16 || w.id.count > 64 { return false }
             }
             return decoded.badges.allSatisfy { $0.text.count <= 24 && ($0.helpText?.count ?? 0) <= 120 }
@@ -652,7 +652,7 @@ struct StatePropertyTests {
                     }
                     snapshots[id] = ProviderSnapshot(
                         providerID: id,
-                        badges: [ProviderBadge(id: "b", text: Gen.adversarialText(&rng, maxPieces: 4), tintHex: 1)],
+                        badges: [ProviderBadge(id: "b", text: Gen.adversarialText(&rng, maxPieces: 4))],
                         groups: [QuotaGroup(id: "g", title: Gen.adversarialText(&rng, maxPieces: 6), windows: windows)],
                         fetchedAt: Date(timeIntervalSince1970: rng.double(1e9...1.7e9))
                     )

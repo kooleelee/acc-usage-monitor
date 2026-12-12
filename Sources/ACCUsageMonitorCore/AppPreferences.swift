@@ -22,8 +22,11 @@ public final class AppPreferences {
         /// BL-019. A new key on purpose: the legacy `usageMonitor.displayMode` may still hold the removed "compact"
         /// (BL-021: that key is not migrated, so it no longer exists under the new app ID).
         public static let cardStyle = "accUsageMonitor.cardStyle"
-        /// F-03 one-time cleanup marker (read by the executable's `LegacyLaunchAtLoginCleanup`).
-        public static let legacyLaunchAtLoginCleaned = "accUsageMonitor.legacyLaunchAtLoginCleaned"
+        /// F-03 one-time cleanup marker (read by the executable's `LegacyLaunchAtLoginCleanup`). A new key on purpose:
+        /// v1.5.2–v1.5.4 looked for the wrong program name yet still set the earlier `…legacyLaunchAtLoginCleaned`
+        /// marker, so the fixed check runs once more under this key (a run that finds nothing is harmless). Not
+        /// migrated from the old app ID for the same reason.
+        public static let legacyLaunchAtLoginCleaned = "accUsageMonitor.legacyLaunchAtLoginCleanedV2"
         /// BL-021 marker: preferences were already migrated from the pre-rename app ID.
         public static let legacyPreferencesMigrated = "accUsageMonitor.legacyPreferencesMigrated"
 
@@ -33,7 +36,7 @@ public final class AppPreferences {
         /// BL-021：从旧应用 ID 搬运的键（白名单）。
         static let migratable = [
             pinMode, refreshInterval, menuBarPercent, widgetVisible, enabledProviders,
-            anchorX, anchorTopY, hasAnchor, cardStyle, legacyLaunchAtLoginCleaned,
+            anchorX, anchorTopY, hasAnchor, cardStyle,
         ]
     }
 

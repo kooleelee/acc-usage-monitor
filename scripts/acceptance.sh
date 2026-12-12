@@ -29,7 +29,12 @@ echo "==> [2/4] --probe 读取各已启用服务"
 
 echo "==> [3/4] 重启桌面小组件"
 pkill -x ACCUsageMonitor 2>/dev/null || true
-sleep 0.4
+# 等旧进程真正退出（最多约 5 秒）：它还在时新启动的一份拿不到单实例锁，会立刻自行退出，被误判为启动失败。
+for _ in {1..25}; do
+    pgrep -x ACCUsageMonitor >/dev/null || break
+    sleep 0.2
+done
+pgrep -x ACCUsageMonitor >/dev/null && fail "旧的小组件进程 5 秒内没有退出"
 open "$APP_BUNDLE" || fail "无法打开 $APP_BUNDLE"
 sleep 3
 pgrep -x ACCUsageMonitor >/dev/null || fail "小组件启动后 3 秒内退出"
