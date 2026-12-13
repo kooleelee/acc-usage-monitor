@@ -471,7 +471,7 @@ public final class UsageStore {
             task.cancel()
         }
         providerTasks.removeAll()
-        persistCacheSynchronouslyIfDirty()
+        persistCacheIfDirty(synchronously: true)
     }
 
     // MARK: - Adaptive Timers (Minimal Idle Wakeups)
@@ -501,8 +501,10 @@ public final class UsageStore {
             }
         }
         var interval: TimeInterval? = minDelta.map { $0 >= 86_400 ? 600 : 60 }
-        if let oldest = oldestUpdatedAt {
-            let relativeStep: TimeInterval = currentNow.timeIntervalSince(oldest) < 3600 ? 60 : 600
+        // Check the freshest enabled snapshot: Mini Card tooltips show each provider's own relative age (B20-MINIHELP),
+        // so any provider < 1h old needs 60s cadence even when another provider is stale > 1h old (BL-025).
+        if let newest = enabledProviderOrder.compactMap({ states[$0]?.snapshot?.fetchedAt }).max() {
+            let relativeStep: TimeInterval = currentNow.timeIntervalSince(newest) < 3600 ? 60 : 600
             interval = min(interval ?? relativeStep, relativeStep)
         }
         return interval
@@ -675,19 +677,15 @@ public final class UsageStore {
         return CachedUsageData(snapshots: snapshots, savedAt: clock())
     }
 
-    private func persistCacheIfDirty() {
+    private func persistCacheIfDirty(synchronously: Bool = false) {
         guard hasDirtyCache else { return }
         let payload = currentCachePayload()
         guard !payload.snapshots.isEmpty else { return }
         hasDirtyCache = false
-        cacheStore.saveAsync(payload)
-    }
-
-    private func persistCacheSynchronouslyIfDirty() {
-        guard hasDirtyCache else { return }
-        let payload = currentCachePayload()
-        guard !payload.snapshots.isEmpty else { return }
-        hasDirtyCache = false
-        cacheStore.saveSynchronously(payload)
+        if synchronously {
+            cacheStore.saveSynchronously(payload)
+        } else {
+            cacheStore.saveAsync(payload)
+        }
     }
 }

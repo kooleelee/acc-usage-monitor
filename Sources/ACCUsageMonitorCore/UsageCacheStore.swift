@@ -20,6 +20,9 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
 
     private let cacheDirectory: URL?
     private let ioQueue = DispatchQueue(label: AppIdentity.defaultBundleIdentifier + ".cache", qos: .utility)
+    // Exclusively accessed on `ioQueue`; reusing avoids re-allocating encoder/decoder on every cache read/write.
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     public init(directory: URL? = nil) {
         if let directory {
@@ -150,7 +153,7 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
         }
 
         do {
-            var decoded = try JSONDecoder().decode(CachedUsageData.self, from: data)
+            var decoded = try decoder.decode(CachedUsageData.self, from: data)
             guard decoded.schemaVersion == CachedUsageData.currentSchemaVersion else {
                 Self.logger.info("Cache schema version \(decoded.schemaVersion) mismatch; resetting")
                 _ = Darwin.unlinkat(dirFD, Self.cacheFileName, 0)
@@ -162,7 +165,7 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
                 decoded.savedAt = Date()
             }
             var sanitizedSnapshots: [ProviderID: ProviderSnapshot] = [:]
-            for (id, snap) in decoded.snapshots {
+            for (id, snap) in decoded.snapshots where snap.providerID == id {
                 if snap.fetchedAt <= maxAllowedDate {
                     sanitizedSnapshots[id] = snap
                 } else {
@@ -197,7 +200,7 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
 
         let data: Data
         do {
-            data = try JSONEncoder().encode(payload)
+            data = try encoder.encode(payload)
         } catch {
             Self.logger.error("Failed to encode cache payload (code \((error as NSError).code))")
             return

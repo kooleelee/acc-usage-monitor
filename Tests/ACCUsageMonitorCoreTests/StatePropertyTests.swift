@@ -735,4 +735,277 @@ struct StatePropertyTests {
             return !env.values.contains { $0.contains("@") || $0.contains(" ") || $0.contains("\n") || $0.contains(";") }
         }
     }
+
+    // MARK: BL-021 Migration, F-03 Legacy LaunchAgent, BL-025 Consistency & Cadence Proofs
+
+    @Test("BL-021 / INV-MIGRATE-PREFS: legacy preference migration copies only whitelisted valid-typed keys, never overwrites existing values, is strictly idempotent, and always loads valid preferences")
+    @MainActor
+    func legacyPreferenceMigrationProperty() {
+        let migratableSuffixes = [
+            "pinMode", "refreshIntervalMinutes", "menuBarPercent", "widgetVisible",
+            "enabledProviders", "windowAnchorX", "windowAnchorTopY", "hasWindowAnchor", "cardStyle",
+        ]
+        let nonMigratableSuffixes = ["displayMode", "legacyLaunchAtLoginCleaned", "unknownExtra"]
+        forAll(
+            PropertyConfig.scaled(300),
+            generate: { (rng: inout PRNG) -> ([String: Any], [String: Any]) in
+                var legacy: [String: Any] = [:]
+                var existing: [String: Any] = [:]
+                for s in migratableSuffixes + nonMigratableSuffixes where rng.bool(0.5) {
+                    let val: Any = rng.pick([
+                        "floating", "mini", "garbage", NSNumber(value: rng.int(-50...500)),
+                        NSNumber(value: rng.bool()), ["codex", "claudeCode"],
+                        Data([1, 2, 3]), ["bad": 1] as [String: Int], [1, 2, 3] as [Int],
+                    ] as [Any])
+                    legacy["usageMonitor." + s] = val
+                }
+                for s in migratableSuffixes where rng.bool(0.25) {
+                    existing["accUsageMonitor." + s] = rng.pick(["desktop", NSNumber(value: 15), NSNumber(value: false)] as [Any])
+                }
+                return (legacy, existing)
+            }
+        ) { (pair: ([String: Any], [String: Any])) -> Bool in
+            let (legacy, existing) = pair
+            let testDefaults = TestDefaults()
+            defer { testDefaults.remove() }
+            for (k, v) in existing { testDefaults.defaults.set(v, forKey: k) }
+
+            let copied = AppPreferences.migrateLegacyPreferences(legacyValues: legacy, into: testDefaults.defaults)
+            var expectedCopies = 0
+            for suffix in migratableSuffixes {
+                let newKey = "accUsageMonitor." + suffix
+                let oldKey = "usageMonitor." + suffix
+                if let original = existing[newKey] {
+                    // Existing value must retain its exact value and never be overwritten (TS-02).
+                    guard let current = testDefaults.defaults.object(forKey: newKey) else { return false }
+                    if let s = original as? String, (current as? String) != s { return false }
+                    if let n = original as? NSNumber, (current as? NSNumber) != n { return false }
+                } else if let v = legacy[oldKey], (v is String || v is NSNumber || v is [String]) {
+                    expectedCopies += 1
+                    guard testDefaults.defaults.object(forKey: newKey) != nil else { return false }
+                } else {
+                    guard testDefaults.defaults.object(forKey: newKey) == nil else { return false }
+                }
+            }
+            for suffix in nonMigratableSuffixes {
+                guard testDefaults.defaults.object(forKey: "accUsageMonitor." + suffix) == nil else { return false }
+            }
+            guard copied == expectedCopies else { return false }
+            // Strict idempotence: a second run copies 0 keys even with new legacy data.
+            guard AppPreferences.migrateLegacyPreferences(
+                legacyValues: ["usageMonitor.pinMode": "floating"],
+                into: testDefaults.defaults
+            ) == 0 else { return false }
+            // Loaded preferences always satisfy bounds.
+            let prefs = AppPreferences(defaults: testDefaults.defaults)
+            return (1...120).contains(prefs.refreshIntervalMinutes)
+        }
+    }
+
+    @Test("F-03 / v1.5.5 (proof): isLegacyLaunchAgent matches if and only if Label is the pre-rename ID and ProgramArguments is a 1-element array ending in /Contents/MacOS/UsageMonitor")
+    func legacyLaunchAgentProof() {
+        let labels: [Any?] = [nil, AppIdentity.legacyBundleIdentifier, AppIdentity.defaultBundleIdentifier, "com.example.other", 42]
+        let progArgs: [Any?] = [
+            nil,
+            [],
+            ["/Applications/AI用量监测.app/Contents/MacOS/UsageMonitor"],
+            ["/Applications/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor"],
+            ["/Applications/AI用量监测.app/Contents/MacOS/UsageMonitor", "--probe"],
+            ["/usr/bin/UsageMonitor"],
+            ["/Applications/AI用量监测.app/Contents/MacOS/UsageMonitor2"],
+            "/Applications/AI用量监测.app/Contents/MacOS/UsageMonitor",
+            [123],
+        ]
+        var cases: [(Int, Int)] = []
+        for li in labels.indices { for pi in progArgs.indices { cases.append((li, pi)) } }
+        proveForAll(cases) { (c: (Int, Int)) -> Bool in
+            var plist: [String: Any] = [:]
+            if let l = labels[c.0] { plist["Label"] = l }
+            if let p = progArgs[c.1] { plist["ProgramArguments"] = p }
+            let expected = (c.0 == 1 && c.1 == 2)
+            return AppIdentity.isLegacyLaunchAgent(plist) == expected
+        }
+    }
+
+    @Test("BL-025 / SU-02 / INV-STRIP-CONSISTENCY: menuBarStripItems picks the exact values of the first non-empty group (and shows .failed on all-empty + error)")
+    @MainActor
+    func menuBarStripNonEmptyGroupProperty() async {
+        let testDefaults = TestDefaults()
+        defer { testDefaults.remove() }
+        let prefs = AppPreferences(defaults: testDefaults.defaults)
+        prefs.enabledProviders = [.codex]
+        forAll(
+            PropertyConfig.scaled(200),
+            generate: { (rng: inout PRNG) -> [Int] in
+                (0..<rng.int(0...4)).map { _ in rng.pick([0, 0, 1, 2]) }
+            }
+        ) { (windowCounts: [Int]) -> Bool in
+            // Distinct remaining fractions per group index so picking the wrong group always fails (TS-02).
+            let groups = windowCounts.enumerated().map { idx, n in
+                let basePct = (idx + 1) * 15 // 15, 30, 45, 60
+                let wins = (0..<n).map { wIdx in
+                    QuotaWindow(
+                        id: "w\(idx)-\(wIdx)",
+                        label: wIdx == 0 ? "5小时额度" : "每周额度",
+                        shortLabel: wIdx == 0 ? "5小时" : "每周",
+                        remainingFraction: Double(basePct + wIdx * 5) / 100.0,
+                        resetState: .unknown,
+                        windowMinutes: wIdx == 0 ? 300 : 10_080
+                    )
+                }
+                return QuotaGroup(id: "g\(idx)", title: "G\(idx)", windows: wins)
+            }
+            let snap = ProviderSnapshot(providerID: .codex, groups: groups, fetchedAt: Date(timeIntervalSince1970: 1_750_000_000))
+            let cache = StaticCache(snapshots: [.codex: snap])
+            let store = UsageStore(
+                providers: [ControllableProvider(id: .codex)],
+                preferences: prefs,
+                cacheStore: cache,
+                isProviderInstalled: { _ in true },
+                autoStartTimers: false
+            )
+            defer { store.shutdown() }
+            let item = store.menuBarStripItems.first
+            guard let firstNonEmptyIdx = windowCounts.firstIndex(where: { $0 > 0 }) else {
+                return item?.content == .unavailable
+            }
+            let expected5h = (firstNonEmptyIdx + 1) * 15
+            let expectedWeekly: MenuBarStripItem.Cell? = windowCounts[firstNonEmptyIdx] > 1
+                ? .percent(expected5h + 5, .tier(QuotaTier(remainingPercent: expected5h + 5)))
+                : nil
+            let expected5hCell: MenuBarStripItem.Cell = .percent(expected5h, .tier(QuotaTier(remainingPercent: expected5h)))
+            return item?.content == .quotas(fiveHour: expected5hCell, weekly: expectedWeekly)
+        }
+
+        // SU-02: cached snapshot whose groups all have empty windows + refresh failure -> `.failed` (not `.unavailable`).
+        let emptySnap = ProviderSnapshot(providerID: .codex, groups: [QuotaGroup(id: "empty", title: "Empty", windows: [])], fetchedAt: Date(timeIntervalSince1970: 1_750_000_000))
+        let errProvider = FailingProvider(id: .codex, error: ProviderError(provider: .codex, kind: .networkFailure, userMessage: "网络异常"))
+        let errStore = UsageStore(
+            providers: [errProvider],
+            preferences: prefs,
+            cacheStore: StaticCache(snapshots: [.codex: emptySnap]),
+            isProviderInstalled: { _ in true },
+            autoStartTimers: false
+        )
+        defer { errStore.shutdown() }
+        errStore.refreshProvider(.codex, force: true)
+        for _ in 0..<100 where errStore.isAnyRefreshing {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(errStore.menuBarStripItems.first?.content == .failed)
+    }
+
+    @Test("BL-025 / INV-CLOCK-CADENCE (proof): clock cadence is 60s whenever ANY enabled provider was updated < 1h ago or resets < 24h, even if another provider is stale > 1h — all 81 combinations")
+    @MainActor
+    func clockCadenceMixedFreshnessProof() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        // Age in seconds (nil = no snapshot), reset offset in seconds (nil = untouched)
+        let ages: [TimeInterval?] = [nil, 300, 7_200]
+        let resets: [TimeInterval?] = [nil, 1_800, 172_800]
+        var cases: [(TimeInterval?, TimeInterval?, TimeInterval?, TimeInterval?)] = []
+        for a1 in ages { for r1 in resets { for a2 in ages { for r2 in resets {
+            cases.append((a1, r1, a2, r2))
+        } } } }
+        let testDefaults = TestDefaults()
+        defer { testDefaults.remove() }
+        let prefs = AppPreferences(defaults: testDefaults.defaults)
+        prefs.enabledProviders = [.codex, .claudeCode]
+
+        proveForAll(cases) { (c: (TimeInterval?, TimeInterval?, TimeInterval?, TimeInterval?)) -> Bool in
+            var snaps: [ProviderID: ProviderSnapshot] = [:]
+            if let a1 = c.0 {
+                let rs: QuotaResetState = c.1.map { .scheduled(now.addingTimeInterval($0)) } ?? .untouched
+                snaps[.codex] = ProviderSnapshot(
+                    providerID: .codex,
+                    groups: [QuotaGroup(id: "g", title: "G", windows: [
+                        QuotaWindow(id: "w", label: "5小时额度", shortLabel: "5小时", remainingFraction: rs == .untouched ? 1.0 : 0.5, resetState: rs, windowMinutes: 300)
+                    ])],
+                    fetchedAt: now.addingTimeInterval(-a1)
+                )
+            }
+            if let a2 = c.2 {
+                let rs: QuotaResetState = c.3.map { .scheduled(now.addingTimeInterval($0)) } ?? .untouched
+                snaps[.claudeCode] = ProviderSnapshot(
+                    providerID: .claudeCode,
+                    groups: [QuotaGroup(id: "g", title: "G", windows: [
+                        QuotaWindow(id: "w", label: "5小时额度", shortLabel: "5小时", remainingFraction: rs == .untouched ? 1.0 : 0.5, resetState: rs, windowMinutes: 300)
+                    ])],
+                    fetchedAt: now.addingTimeInterval(-a2)
+                )
+            }
+            let store = UsageStore(
+                providers: [ControllableProvider(id: .codex), ControllableProvider(id: .claudeCode)],
+                preferences: prefs,
+                cacheStore: StaticCache(snapshots: snaps),
+                clock: { now },
+                isProviderInstalled: { _ in true },
+                autoStartTimers: false
+            )
+            defer { store.shutdown() }
+            let actual = store.desiredClockIntervalSeconds
+            if snaps.isEmpty { return actual == nil }
+            let anyFresh = [c.0, c.2].compactMap { $0 }.contains { $0 < 3600 }
+            let anyShortReset = [(c.0, c.1), (c.2, c.3)].contains { $0.0 != nil && ($0.1 ?? .infinity) < 86_400 }
+            let expected: TimeInterval = (anyFresh || anyShortReset) ? 60 : 600
+            return actual == expected
+        }
+    }
+
+    @Test("BL-025 / INV-CACHE-OWNER: tampered cache entries whose dictionary key disagrees with snapshot.providerID are dropped on load while valid entries survive")
+    func cacheOwnerMismatchProperty() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("accusagemonitor-owner-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = UsageCacheStore(directory: dir)
+        let validWindow: [String: Any] = ["id": "w", "label": "5小时额度", "shortLabel": "5小时", "remainingFraction": 0.5, "resetState": ["unknown": [:]]]
+        let validGroup: [String: Any] = ["id": "g", "title": "G", "shortTitle": "G", "windows": [validWindow]]
+
+        let all = ProviderID.allCases
+        var cases: [(ProviderID, ProviderID)] = []
+        for k in all { for v in all { cases.append((k, v)) } }
+        proveForAll(cases) { (pair: (ProviderID, ProviderID)) -> Bool in
+            let (keyID, bodyID) = pair
+            // Ensure the directory exists with 0700 by writing a valid seed first.
+            store.saveSynchronously(CachedUsageData(snapshots: [:], savedAt: Date(timeIntervalSince1970: 1_750_000_000)))
+            let payload: [String: Any] = [
+                "schemaVersion": CachedUsageData.currentSchemaVersion,
+                "savedAt": 0,
+                // Swift Codable encodes `[ProviderID: ProviderSnapshot]` as a flat alternating array [key, value, ...].
+                "snapshots": [
+                    keyID.rawValue,
+                    [
+                        "providerID": bodyID.rawValue,
+                        "badges": [] as [[String: Any]],
+                        "groups": [validGroup],
+                        "fetchedAt": 0,
+                    ] as [String: Any],
+                ] as [Any],
+            ]
+            guard let url = store.cacheFileURL,
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  (try? data.write(to: url)) != nil
+            else { return false }
+            _ = chmod(url.path, 0o600)
+            guard let loaded = store.load() else { return false }
+            if keyID == bodyID {
+                return loaded.snapshots[keyID]?.providerID == keyID
+            }
+            return loaded.snapshots[keyID] == nil
+        }
+    }
+}
+
+private final class StaticCache: UsageCacheStoring, @unchecked Sendable {
+    let payload: CachedUsageData
+    init(snapshots: [ProviderID: ProviderSnapshot]) {
+        self.payload = CachedUsageData(snapshots: snapshots, savedAt: Date(timeIntervalSince1970: 1_750_000_000))
+    }
+    func load() -> CachedUsageData? { payload }
+    func saveAsync(_ payload: CachedUsageData) {}
+    func saveSynchronously(_ payload: CachedUsageData) {}
+}
+
+private struct FailingProvider: UsageProvider, Sendable {
+    let id: ProviderID
+    let error: ProviderError
+    func fetch() async throws -> ProviderSnapshot { throw error }
 }

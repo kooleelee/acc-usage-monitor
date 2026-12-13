@@ -217,66 +217,79 @@ public enum CLIEnvironment {
             stages = [trustedToolPaths, systemSafePaths]
         }
 
+        func probeDirectory(_ dir: String) -> ResolvedExecutable? {
+            guard dir.hasPrefix("/") else { return nil }
+            let candidate = (dir as NSString).appendingPathComponent(name)
+            // Fast check via lstat (never follows symlinks): skips walking ancestors of directories where the CLI
+            // does not even exist, without changing security checks for any path that exists (BL-025).
+            var probeStat = stat()
+            guard lstat(candidate, &probeStat) == 0 else { return nil }
+            guard isSafeDirectory(dir) else { return nil }
+            return resolveWithSafeDirs(candidate: candidate)
+        }
+
         for stage in stages {
             for dir in stage {
-                guard isSafeDirectory(dir) else { continue }
-                let candidate = (dir as NSString).appendingPathComponent(name)
-                if let resolved = resolveWithSafeDirs(candidate: candidate) {
-                    return resolved
-                }
+                if let resolved = probeDirectory(dir) { return resolved }
             }
         }
 
         if searchPaths == nil {
             for dir in dynamicVersionManagerPaths() {
-                guard isSafeDirectory(dir) else { continue }
-                let candidate = (dir as NSString).appendingPathComponent(name)
-                if let resolved = resolveWithSafeDirs(candidate: candidate) {
-                    return resolved
-                }
+                if let resolved = probeDirectory(dir) { return resolved }
             }
         }
 
         if let inheritedPath {
             for rawDir in inheritedPath.split(separator: ":").map(String.init) {
-                guard isSafeDirectory(rawDir) else { continue }
-                let candidate = (rawDir as NSString).appendingPathComponent(name)
-                if let resolved = resolveWithSafeDirs(candidate: candidate) {
-                    return resolved
-                }
+                if let resolved = probeDirectory(rawDir) { return resolved }
             }
         }
         if searchPaths == nil {
             for dir in legacyFallbackPaths {
-                guard isSafeDirectory(dir) else { continue }
-                let candidate = (dir as NSString).appendingPathComponent(name)
-                if let resolved = resolveWithSafeDirs(candidate: candidate) {
-                    return resolved
-                }
+                if let resolved = probeDirectory(dir) { return resolved }
             }
         }
         return nil
+    }
+
+    /// Shared provider executable lookup supporting both production search and temp-dir test executables.
+    static func resolveProviderExecutable(
+        named name: String,
+        customPath: String?,
+        allowTempForTesting: Bool
+    ) -> ResolvedExecutable? {
+        if allowTempForTesting, let custom = customPath {
+            guard let valid = validateExecutablePath(custom, allowTempForTesting: true) else { return nil }
+            let parent = URL(fileURLWithPath: valid).deletingLastPathComponent().path
+            return ResolvedExecutable(executablePath: valid, extraSafePathDirs: [parent])
+        }
+        return findExecutableResolved(named: name, customPath: customPath)
     }
 
     static func resolveWithSafeDirs(
         candidate: String,
         allowTempForTesting: Bool = false
     ) -> ResolvedExecutable? {
-        guard let validPath = validateExecutablePath(candidate, allowTempForTesting: allowTempForTesting) else {
+        guard let (validPath, canonicalResolvedParent) = validateExecutableWithParent(
+            candidate,
+            allowTempForTesting: allowTempForTesting
+        ) else {
             return nil
         }
         let originalParent = URL(fileURLWithPath: candidate).deletingLastPathComponent().path
-        let resolvedParent = URL(fileURLWithPath: validPath).deletingLastPathComponent().path
         var extraDirs: [String] = []
         // Always emit canonicalized paths so symlink TOCTOU cannot enter PATH, while keeping
         // canonicalOriginalParent so nvm/npm-global shims still locate sibling `bin/node` (R3-10, R4-07).
-        if let canonicalOriginalParent = safeCanonicalDirectory(originalParent, allowTempForTesting: allowTempForTesting) {
-            extraDirs.append(canonicalOriginalParent)
-        }
-        if let canonicalResolvedParent = safeCanonicalDirectory(resolvedParent, allowTempForTesting: allowTempForTesting),
-           !extraDirs.contains(canonicalResolvedParent)
-        {
+        if originalParent == canonicalResolvedParent {
             extraDirs.append(canonicalResolvedParent)
+        } else {
+            if let canonicalOriginalParent = safeCanonicalDirectory(originalParent, allowTempForTesting: allowTempForTesting) {
+                extraDirs.append(canonicalOriginalParent)
+            }
+            if !extraDirs.contains(canonicalResolvedParent) {
+                extraDirs.append(canonicalResolvedParent)
+            }
         }
         return ResolvedExecutable(executablePath: validPath, extraSafePathDirs: extraDirs)
     }
@@ -323,6 +336,25 @@ public enum CLIEnvironment {
         isSafeDirectory(path, allowTempForTesting: false)
     }
 
+    /// Shared ownership & writability check: owned by current user or root; not world-writable; group-writable only
+    /// for wheel (0) or admin (80, Homebrew `/opt/homebrew/bin` compatibility).
+    private static func isSafeOwnerAndMode(
+        _ st: stat,
+        uid: uid_t,
+        allowSystemTempRoot: Bool = false
+    ) -> Bool {
+        guard st.st_uid == uid || st.st_uid == 0 else { return false }
+        if !allowSystemTempRoot {
+            if (st.st_mode & S_IWOTH) != 0 { return false }
+            if (st.st_mode & S_IWGRP) != 0, st.st_gid != 0 && st.st_gid != 80 { return false }
+        }
+        return true
+    }
+
+    private static func isSystemTempRoot(_ path: String) -> Bool {
+        path == "/tmp" || path == "/private/tmp" || path == "/var/tmp" || path == "/private/var/tmp"
+    }
+
     /// Validates every lexical prefix component BEFORE symlink resolution using `lstat` (R4-07).
     /// Prevents symlinks placed inside untrusted/temp directories (e.g. `/tmp/link -> /opt/homebrew/bin`)
     /// from bypassing `forbiddenTempPrefixes` and ancestor ownership/permission checks.
@@ -349,25 +381,16 @@ public enum CLIEnvironment {
             let p = current.path
             var st = stat()
             guard lstat(p, &st) == 0 else { return false }
-            guard st.st_uid == uid || st.st_uid == 0 else { return false }
 
             let fileType = st.st_mode & S_IFMT
             if fileType == S_IFLNK {
-                // Symlink owned by current user or root (e.g. `/var -> private/var`, Homebrew/nvm shims);
-                // continue walking up to verify its parent directory chain is safe.
+                guard st.st_uid == uid || st.st_uid == 0 else { return false }
             } else if fileType == S_IFDIR {
-                let isAllowedSystemTempRoot = allowTempForTesting && (p == "/tmp" || p == "/private/tmp" || p == "/var/tmp" || p == "/private/var/tmp")
-                if !isAllowedSystemTempRoot && (st.st_mode & S_IWOTH) != 0 { return false }
-                if !isAllowedSystemTempRoot && (st.st_mode & S_IWGRP) != 0 {
-                    let gid = st.st_gid
-                    guard gid == 0 || gid == 80 else { return false }
+                guard isSafeOwnerAndMode(st, uid: uid, allowSystemTempRoot: allowTempForTesting && isSystemTempRoot(p)) else {
+                    return false
                 }
             } else if isLeaf && allowLeafRegularFile && fileType == S_IFREG {
-                if (st.st_mode & S_IWOTH) != 0 { return false }
-                if (st.st_mode & S_IWGRP) != 0 {
-                    let gid = st.st_gid
-                    guard gid == 0 || gid == 80 else { return false }
-                }
+                guard isSafeOwnerAndMode(st, uid: uid) else { return false }
             } else {
                 return false
             }
@@ -405,15 +428,10 @@ public enum CLIEnvironment {
         while true {
             let p = current.path
             var st = stat()
-            guard stat(p, &st) == 0 else { return nil }
-            guard (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
-            let isAllowedSystemTempRoot = allowTempForTesting && (p == "/tmp" || p == "/private/tmp" || p == "/var/tmp" || p == "/private/var/tmp")
-            if !isAllowedSystemTempRoot && (st.st_mode & S_IWOTH) != 0 { return nil }
-            guard st.st_uid == uid || st.st_uid == 0 else { return nil }
-            if !isAllowedSystemTempRoot && (st.st_mode & S_IWGRP) != 0 {
-                let gid = st.st_gid
-                guard gid == 0 || gid == 80 else { return nil }
-            }
+            guard stat(p, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  isSafeOwnerAndMode(st, uid: uid, allowSystemTempRoot: allowTempForTesting && isSystemTempRoot(p))
+            else { return nil }
             if p == "/" { break }
             let parent = current.deletingLastPathComponent()
             if parent.path == p { break }
@@ -427,6 +445,13 @@ public enum CLIEnvironment {
     }
 
     static func validateExecutablePath(_ path: String, allowTempForTesting: Bool) -> String? {
+        validateExecutableWithParent(path, allowTempForTesting: allowTempForTesting)?.executablePath
+    }
+
+    private static func validateExecutableWithParent(
+        _ path: String,
+        allowTempForTesting: Bool
+    ) -> (executablePath: String, canonicalParent: String)? {
         guard validateLexicalPrefixChain(path, allowLeafRegularFile: true, allowTempForTesting: allowTempForTesting) else {
             return nil
         }
@@ -434,25 +459,17 @@ public enum CLIEnvironment {
         let resolved = resolvedURL.path
 
         let parentDir = resolvedURL.deletingLastPathComponent().path
-        guard isSafeDirectory(parentDir, allowTempForTesting: allowTempForTesting) else {
+        guard let canonicalParent = safeCanonicalDirectory(parentDir, allowTempForTesting: allowTempForTesting) else {
             return nil
         }
 
         var st = stat()
-        guard stat(resolved, &st) == 0 else { return nil }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        guard (st.st_mode & S_IWOTH) == 0 else { return nil }
-
-        let uid = getuid()
-        guard st.st_uid == uid || st.st_uid == 0 else { return nil }
-
-        if (st.st_mode & S_IWGRP) != 0 {
-            let gid = st.st_gid
-            guard gid == 0 || gid == 80 else { return nil }
-        }
-
-        guard access(resolved, X_OK) == 0 else { return nil }
-        return resolved
+        guard stat(resolved, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              isSafeOwnerAndMode(st, uid: getuid()),
+              access(resolved, X_OK) == 0
+        else { return nil }
+        return (resolved, canonicalParent)
     }
 
     public static func isInsideForbiddenTemp(_ resolvedPath: String) -> Bool {

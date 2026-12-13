@@ -20,15 +20,21 @@ usage() {
 EOF
 }
 
-if [[ $# -lt 1 ]]; then
+if [[ $# -lt 1 || $# -gt 2 ]]; then
     usage
     exit 1
 fi
 
 TARGET_ARG="$1"
 DRY_RUN=0
-if [[ "${2:-}" == "--dry-run" ]]; then
-    DRY_RUN=1
+if [[ $# -eq 2 ]]; then
+    if [[ "$2" == "--dry-run" ]]; then
+        DRY_RUN=1
+    else
+        echo "错误：不支持的选项 '$2'（仅支持 --dry-run）" >&2
+        usage
+        exit 1
+    fi
 fi
 
 if [[ ! -f "$VERSION_FILE" ]]; then
@@ -89,7 +95,8 @@ if git -C "$ROOT_DIR" rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; th
     exit 1
 fi
 
-if [[ ! -f "$CHANGELOG_FILE" ]] || ! grep -q "^## \[$NEW_VERSION\]" "$CHANGELOG_FILE"; then
+ESCAPED_VERSION="${NEW_VERSION//./\\.}"
+if [[ ! -f "$CHANGELOG_FILE" ]] || ! grep -q "^## \[${ESCAPED_VERSION}\]" "$CHANGELOG_FILE"; then
     echo "错误：CHANGELOG.md 中未找到 '## [$NEW_VERSION]' 章节，请先整理更新日志再发布" >&2
     exit 1
 fi
@@ -97,7 +104,7 @@ fi
 NEXT_BUILD="$(( $(git -C "$ROOT_DIR" rev-list --count HEAD) + 1 ))"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] 将更新 VERSION=$NEW_VERSION，CFBundleVersion=$NEXT_BUILD"
+    echo "[dry-run] 将更新 VERSION=${NEW_VERSION}，CFBundleVersion=${NEXT_BUILD}"
     echo "[dry-run] 将执行 ./scripts/build_app.sh 并创建提交与 Tag $TAG_NAME"
     echo "[dry-run] 将生成分发压缩包 dist/ACCUsageMonitor-${TAG_NAME}-macOS-arm64.zip"
     exit 0

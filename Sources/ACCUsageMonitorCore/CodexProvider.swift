@@ -37,22 +37,11 @@ public struct CodexProvider: UsageProvider, Sendable {
     }
 
     public func fetch() async throws -> ProviderSnapshot {
-        let resolved: ResolvedExecutable?
-        if allowTempExecutableForTesting, let custom = customExecutablePath {
-            if let valid = CLIEnvironment.validateExecutablePath(custom, allowTempForTesting: true) {
-                let parent = URL(fileURLWithPath: valid).deletingLastPathComponent().path
-                resolved = ResolvedExecutable(executablePath: valid, extraSafePathDirs: [parent])
-            } else {
-                resolved = nil
-            }
-        } else {
-            resolved = CLIEnvironment.findExecutableResolved(
-                named: "codex",
-                customPath: customExecutablePath
-            )
-        }
-
-        guard let resolved else {
+        guard let resolved = CLIEnvironment.resolveProviderExecutable(
+            named: "codex",
+            customPath: customExecutablePath,
+            allowTempForTesting: allowTempExecutableForTesting
+        ) else {
             throw ProviderError(
                 provider: .codex,
                 kind: .cliNotFound,
@@ -206,8 +195,7 @@ public struct CodexProvider: UsageProvider, Sendable {
                 drainStderrBounded()
                 terminationGuard.ensureReaped(gracePeriodSeconds: 0.15)
                 try throwIfAborted()
-                let stderrText = String(data: stderrBuffer.snapshot().data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let stderrText = stderrBuffer.safeUTF8Text()
                 throw ProviderError.classifyFailure(
                     provider: .codex,
                     rawDetail: stderrText.isEmpty ? error.localizedDescription : stderrText,
@@ -261,16 +249,7 @@ public struct CodexProvider: UsageProvider, Sendable {
         }
 
         while true {
-            switch terminationGuard.stopReason {
-            case .timeout:
-                throw ProviderError(provider: .codex, kind: .timeout, userMessage: "读取 Codex 额度超时")
-            case .cancelled:
-                throw ProviderError(provider: .codex, kind: .cancelled, userMessage: "已取消 Codex 刷新")
-            case .outputLimitExceeded:
-                throw ProviderError(provider: .codex, kind: .outputLimitExceeded, userMessage: "Codex 输出超出安全上限")
-            case .none, .completed:
-                break
-            }
+            try throwIfAborted()
 
             let remainingMs = Int32(min(max((deadline - UptimeClock.now()) * 1000.0, 0), 500))
             if remainingMs <= 0 {
@@ -296,7 +275,7 @@ public struct CodexProvider: UsageProvider, Sendable {
             if pollCount == 2 && pfds[1].revents != 0 {
                 let n = Darwin.read(stderrFD, &readBuf, readBuf.count)
                 if n > 0 {
-                    _ = stderrBuffer.append(Data(readBuf[0..<n]))
+                    _ = stderrBuffer.append(readBuf[0..<n])
                 } else if n == 0 || (n < 0 && errno != EINTR) {
                     stderrFD = -1
                 }
@@ -322,10 +301,11 @@ public struct CodexProvider: UsageProvider, Sendable {
                 }
                 lineBuffer.append(contentsOf: readBuf[0..<bytesRead])
 
-                while let newlineIdx = lineBuffer.firstIndex(of: 0x0A) {
-                    let lineData = lineBuffer.subdata(in: 0..<newlineIdx)
-                    lineBuffer.removeSubrange(0...newlineIdx)
-                    if lineData.count > Self.maxLineBytes {
+                // O(N) cursor scan over `lineBuffer`, compacting once per read instead of shifting per line.
+                var scanStart = lineBuffer.startIndex
+                while let newlineIdx = lineBuffer[scanStart...].firstIndex(of: 0x0A) {
+                    let lineLen = newlineIdx - scanStart
+                    if lineLen > Self.maxLineBytes {
                         terminationGuard.abort(reason: .outputLimitExceeded)
                         throw ProviderError(
                             provider: .codex,
@@ -333,9 +313,14 @@ public struct CodexProvider: UsageProvider, Sendable {
                             userMessage: "Codex 单行响应超过 256 KB 上限"
                         )
                     }
+                    let lineData = Data(lineBuffer[scanStart..<newlineIdx])
+                    scanStart = newlineIdx + 1
                     if let snapshot = try processLine(lineData) {
                         return snapshot
                     }
+                }
+                if scanStart > lineBuffer.startIndex {
+                    lineBuffer.removeSubrange(lineBuffer.startIndex..<scanStart)
                 }
 
                 if lineBuffer.count > Self.maxLineBytes {
@@ -353,24 +338,17 @@ public struct CodexProvider: UsageProvider, Sendable {
             return snapshot
         }
 
-        switch terminationGuard.stopReason {
-        case .timeout:
-            throw ProviderError(provider: .codex, kind: .timeout, userMessage: "读取 Codex 额度超时")
-        case .cancelled:
-            throw ProviderError(provider: .codex, kind: .cancelled, userMessage: "已取消 Codex 刷新")
-        case .outputLimitExceeded:
-            throw ProviderError(provider: .codex, kind: .outputLimitExceeded, userMessage: "Codex 输出超出安全上限")
-        case .none, .completed:
-            drainStderrBounded()
-            terminationGuard.ensureReaped(gracePeriodSeconds: 0.15)
-            let stderrText = String(data: stderrBuffer.snapshot().data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw ProviderError.classifyFailure(
-                provider: .codex,
-                rawDetail: stderrText.isEmpty ? "未收到 Codex 额度响应" : stderrText,
-                exitCode: process.isRunning ? nil : process.terminationStatus
-            )
-        }
+        try throwIfAborted()
+        drainStderrBounded()
+        terminationGuard.ensureReaped(gracePeriodSeconds: 0.15)
+        // Re-check after the grace/reap window so a timeout/cancel arriving during exit isn't misclassified (PC-02).
+        try throwIfAborted()
+        let stderrText = stderrBuffer.safeUTF8Text()
+        throw ProviderError.classifyFailure(
+            provider: .codex,
+            rawDetail: stderrText.isEmpty ? "未收到 Codex 额度响应" : stderrText,
+            exitCode: process.isRunning ? nil : process.terminationStatus
+        )
     }
 
     // MARK: - Pure Testable JSON-RPC Parsers (Typed Codable — Immune to CFBoolean Confusion)

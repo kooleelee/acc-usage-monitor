@@ -75,6 +75,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     private let authTimeoutSeconds: TimeInterval
     private let customExecutablePath: String?
     private let allowTempExecutableForTesting: Bool
+    private let testSourceEnv: [String: String]?
     private let runState = OSAllocatedUnfairLock(initialState: RunState())
 
     public init(timeoutSeconds: TimeInterval = 30, customExecutablePath: String? = nil) {
@@ -82,13 +83,20 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         self.authTimeoutSeconds = 10
         self.customExecutablePath = customExecutablePath
         self.allowTempExecutableForTesting = false
+        self.testSourceEnv = nil
     }
 
-    init(timeoutSeconds: TimeInterval = 30, authTimeoutSeconds: TimeInterval = 10, testExecutablePath: String) {
+    init(
+        timeoutSeconds: TimeInterval = 30,
+        authTimeoutSeconds: TimeInterval = 10,
+        testExecutablePath: String,
+        testSourceEnv: [String: String]? = nil
+    ) {
         self.timeoutSeconds = timeoutSeconds
         self.authTimeoutSeconds = authTimeoutSeconds
         self.customExecutablePath = testExecutablePath
         self.allowTempExecutableForTesting = true
+        self.testSourceEnv = testSourceEnv
     }
 
     public func prepareForManualRetry() {
@@ -99,7 +107,9 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     /// killed early (only by its timeouts), so Claude Code is never interrupted mid token renewal; a cancelled caller
     /// still returns only after the shared run ends, and then throws `.cancelled` so its result is discarded.
     public func fetch() async throws -> ProviderSnapshot {
-        try Task.checkCancellation()
+        if Task.isCancelled {
+            throw ProviderError(provider: .claudeCode, kind: .cancelled, userMessage: "已取消 Claude Code 刷新")
+        }
         let task: Task<ProviderSnapshot, Error> = try runState.withLock { s in
             if let running = s.inFlight {
                 s.liveWaiters += 1
@@ -126,10 +136,19 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             if first { runState.withLock { $0.liveWaiters -= 1 } }
         }
         defer { releaseWaiter() }
-        let snapshot = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            releaseWaiter()
+        let snapshot: ProviderSnapshot
+        do {
+            snapshot = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                releaseWaiter()
+            }
+        } catch {
+            // PC-03: a cancelled waiter always surfaces `.cancelled` even if the shared run later failed.
+            if Task.isCancelled {
+                throw ProviderError(provider: .claudeCode, kind: .cancelled, userMessage: "已取消 Claude Code 刷新")
+            }
+            throw error
         }
         if Task.isCancelled {
             throw ProviderError(provider: .claudeCode, kind: .cancelled, userMessage: "已取消 Claude Code 刷新")
@@ -145,8 +164,10 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
 
     private func runOnce() async throws -> ProviderSnapshot {
         let resolved = try resolveExecutable()
-        let environment = CLIEnvironment.whitelistedEnvironment(extraSafePathDirs: resolved.extraSafePathDirs)
-            .merging(Self.quietEnvironment) { _, quiet in quiet }
+        let environment = CLIEnvironment.whitelistedEnvironment(
+            sourceEnv: testSourceEnv ?? ProcessInfo.processInfo.environment,
+            extraSafePathDirs: resolved.extraSafePathDirs
+        ).merging(Self.quietEnvironment) { _, quiet in quiet }
         // Fail closed to `/` rather than inheriting the caller's cwd (e.g. a project dir when `--probe` runs in a shell).
         let workingDirectory = Self.preparedWorkingDirectory() ?? "/"
 
@@ -161,7 +182,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 currentDirectoryPath: workingDirectory
             )
         } catch let err as ProcessRunnerError {
-            throw Self.mapRunnerError(err)
+            throw ProviderError.from(err, provider: .claudeCode, cliNoun: "命令行")
         }
 
         // Sequential (never concurrent with /usage) so two claude processes never race on token renewal.
@@ -184,7 +205,8 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 stdout: usage.stdout,
                 stderr: usage.stderr,
                 exitCode: usage.exitCode,
-                authStatus: auth
+                authStatus: auth,
+                stderrTruncated: usage.stderrTruncated
             )
         } catch is ModelCallDetected {
             runState.withLock { $0.pausedAfterModelCall = true }
@@ -205,18 +227,12 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     }
 
     private func resolveExecutable() throws -> ResolvedExecutable {
-        let resolved: ResolvedExecutable?
-        if allowTempExecutableForTesting, let custom = customExecutablePath {
-            if let valid = CLIEnvironment.validateExecutablePath(custom, allowTempForTesting: true) {
-                let parent = URL(fileURLWithPath: valid).deletingLastPathComponent().path
-                resolved = ResolvedExecutable(executablePath: valid, extraSafePathDirs: [parent])
-            } else {
-                resolved = nil
-            }
-        } else {
-            resolved = CLIEnvironment.findExecutableResolved(named: "claude", customPath: customExecutablePath)
-                .map(Self.addingNodeForLegacyInstall)
-        }
+        let base = CLIEnvironment.resolveProviderExecutable(
+            named: "claude",
+            customPath: customExecutablePath,
+            allowTempForTesting: allowTempExecutableForTesting
+        )
+        let resolved = allowTempExecutableForTesting ? base : base.map(Self.addingNodeForLegacyInstall)
         guard let resolved else {
             throw ProviderError(
                 provider: .claudeCode,
@@ -245,29 +261,6 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             return nil
         }
         return Self.parseAuthStatus(result.stdout)
-    }
-
-    private static func mapRunnerError(_ err: ProcessRunnerError) -> ProviderError {
-        switch err {
-        case .timeout:
-            return ProviderError(provider: .claudeCode, kind: .timeout, userMessage: "读取 Claude Code 额度超时")
-        case .cancelled:
-            return ProviderError(provider: .claudeCode, kind: .cancelled, userMessage: "已取消 Claude Code 刷新")
-        case let .outputLimitExceeded(msg):
-            return ProviderError(
-                provider: .claudeCode,
-                kind: .outputLimitExceeded,
-                userMessage: "Claude Code 输出超出安全上限",
-                diagnosticDetail: msg
-            )
-        case let .launchFailed(detail):
-            return ProviderError(
-                provider: .claudeCode,
-                kind: .processFailed,
-                userMessage: "无法启动 claude 命令行",
-                diagnosticDetail: detail
-            )
-        }
     }
 
     static func modelCallPausedError() -> ProviderError {
@@ -311,7 +304,8 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         stderr: Data,
         exitCode: Int32,
         authStatus: ClaudeAuthStatus?,
-        now: Date = Date()
+        now: Date = Date(),
+        stderrTruncated: Bool = false
     ) throws -> ProviderSnapshot {
         let dto = decodeLastJSONObject(ClaudeCLIResultDTO.self, from: stdout)
         if let dto {
@@ -339,8 +333,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             )
         }
 
-        let stderrText = String(data: stderr, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stderrText = BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
         // Keep the raw text (capped at the redaction input limit) for classification: redacting first would mask
         // keywords such as `invalid_grant` / `expired` sitting in a `token: …` value and turn a login problem into a
         // generic failure (RR-SEC-01). ProviderError.init redacts the whole text once before shortening it to 280,
@@ -565,12 +558,17 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         }
 
         // Time only (an older output form; current CLIs print a date): today while still ahead, otherwise tomorrow.
-        // The text cannot tell "just passed" from "in almost a day"; see Known-Deferred B20-TIMEONLY.
-        guard let date = wallClock(year: thisYear, month: thisMonth, day: thisDay) else { return nil }
-        if date < now {
-            return calendar.date(byAdding: .day, value: 1, to: date)
+        // Validate tomorrow through `wallClock` too so DST spring-forward neither drops valid tomorrow times when
+        // today's wall-clock time fell in the gap nor silently shifts tomorrow's gap time forward an hour (BL-025).
+        if let todayDate = wallClock(year: thisYear, month: thisMonth, day: thisDay), todayDate >= now {
+            return todayDate
         }
-        return date
+        guard let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) else {
+            return nil
+        }
+        let tom = calendar.dateComponents([.year, .month, .day], from: tomorrowStart)
+        guard let ty = tom.year, let tm = tom.month, let td = tom.day else { return nil }
+        return wallClock(year: ty, month: tm, day: td)
     }
 
     private static func buildSnapshot(_ parsed: ParsedUsageText, authStatus: ClaudeAuthStatus?, now: Date) -> ProviderSnapshot {

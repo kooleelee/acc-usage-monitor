@@ -55,7 +55,7 @@ private struct AgyGroupSpec: CustomStringConvertible {
     var description: String { "\(name)\(buckets)" }
 }
 
-private func agyEnvelope(_ groups: [AgyGroupSpec]) -> String {
+private func agyEnvelope(_ groups: [AgyGroupSpec], prettyPrinted: Bool = false) -> String {
     let rawGroups: [[String: Any]] = groups.map { g in
         [
             "name": g.name,
@@ -68,13 +68,16 @@ private func agyEnvelope(_ groups: [AgyGroupSpec]) -> String {
         ]
     }
     let obj: [String: Any] = ["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": rawGroups]]]
-    return String(data: jsonData(obj), encoding: .utf8) ?? ""
+    let options: JSONSerialization.WritingOptions = prettyPrinted ? [.prettyPrinted] : []
+    let data = (try? JSONSerialization.data(withJSONObject: obj, options: options)) ?? Data()
+    return String(data: data, encoding: .utf8) ?? ""
 }
 
 private let agyNoiseLines = [
     #"I1205 server.go:100 starting "unclosed quote and {unclosed brace"#,
     "I1205 server.go:101 status {pid: 123, mode: \"cli\"}",
     "{}", #"{"x":1}"#, "}{", "\"", "W1206 retry {", "{{{{", "}}}}", "log: done }", #"{"nested":{"a":[1,2,{"b":"}"}]}}"#,
+    #"{"status":"starting"}"#, #"{"error":"transient retry"}"#,
 ]
 
 // MARK: - Claude
@@ -181,11 +184,11 @@ struct ParserPropertyTests {
 
     // MARK: Antigravity
 
-    @Test("R2-21, R3-09, BL-003: noisy log lines before the JSON change nothing; only the first Gemini group is shown; windows stay 0…100")
+    @Test("R2-21, R3-09, BL-003, BL-025: noisy log lines (including JSON status/error logs) before compact or pretty-printed JSON change nothing; only the first Gemini group is shown; windows stay 0…100")
     func antigravityParsing() {
         forAll(
             PropertyConfig.scaled(1_000),
-            generate: { (rng: inout PRNG) -> ([AgyGroupSpec], [String]) in
+            generate: { (rng: inout PRNG) -> ([AgyGroupSpec], [String], Bool) in
                 let names = ["Gemini Models", "gemini-3-pro", "Claude and GPT models", "GPT-OSS", "Other Models", "Gemini & Claude"]
                 let groups = (0..<rng.int(1...4)).map { _ -> AgyGroupSpec in
                     AgyGroupSpec(
@@ -200,14 +203,14 @@ struct ParserPropertyTests {
                     )
                 }
                 let noise = (0..<rng.int(0...5)).map { _ in rng.pick(agyNoiseLines) }
-                return (groups, noise)
+                return (groups, noise, rng.bool())
             },
-            shrink: { (c: ([AgyGroupSpec], [String])) in
-                Shrink.array(c.0).map { ($0, c.1) } + Shrink.array(c.1).map { (c.0, $0) }
+            shrink: { (c: ([AgyGroupSpec], [String], Bool)) in
+                Shrink.array(c.0).map { ($0, c.1, c.2) } + Shrink.array(c.1).map { (c.0, $0, c.2) }
             }
-        ) { (c: ([AgyGroupSpec], [String])) -> Bool in
-            let (groups, noise) = c
-            let json = agyEnvelope(groups)
+        ) { (c: ([AgyGroupSpec], [String], Bool)) -> Bool in
+            let (groups, noise, pretty) = c
+            let json = agyEnvelope(groups, prettyPrinted: pretty)
             let clean = try? AntigravityProvider.parseUsageOutput(json, now: parseNow)
             let noisy = try? AntigravityProvider.parseUsageOutput((noise + [json]).joined(separator: "\n"), now: parseNow)
             guard clean == noisy else { return false }
@@ -364,6 +367,36 @@ struct ParserPropertyTests {
         #expect(ClaudeCodeProvider.parseResetText("Mar 14 at 2:30am (America/Los_Angeles)", now: now) == nil)
         #expect(ClaudeCodeProvider.parseResetText("Mar 14 at 3:30am (America/Los_Angeles)", now: now) != nil)
         #expect(ClaudeCodeProvider.parseResetText("Aug 1 at 3pm (UTC)", now: now) == nil)
+    }
+
+    @Test("QUAL-20-02 / BL-025 (proof): DST spring-forward time-only resets resolve valid tomorrow times and never shift nonexistent gap times")
+    func claudeDSTTimeOnlyProof() {
+        // Spring-forward transitions (zone, year, month, day, gapHour): wall-clock `gapHour:30` does not exist on that day.
+        let transitions: [(String, Int, Int, Int, Int)] = [
+            ("America/Los_Angeles", 2027, 3, 14, 2),
+            ("America/New_York", 2027, 3, 14, 2),
+            ("Europe/London", 2027, 3, 28, 1),
+            ("Australia/Sydney", 2027, 10, 3, 2),
+        ]
+        proveForAll(transitions) { (t: (String, Int, Int, Int, Int)) -> Bool in
+            let (zoneName, year, month, day, gapHour) = t
+            guard let zone = TimeZone(identifier: zoneName) else { return false }
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = zone
+            let timeText = "\(gapHour):30am (\(zoneName))"
+
+            // 1. On spring-forward day after the gap, tomorrow's `gapHour:30am` IS valid and < 24h away.
+            guard let onSpringDay = cal.date(from: DateComponents(year: year, month: month, day: day, hour: gapHour + 1, minute: 30)),
+                  let expectedTomorrow = cal.date(from: DateComponents(year: year, month: month, day: day + 1, hour: gapHour, minute: 30))
+            else { return false }
+            guard ClaudeCodeProvider.parseResetText(timeText, now: onSpringDay) == expectedTomorrow else { return false }
+
+            // 2. On the evening before spring-forward, tomorrow's `gapHour:30am` does not exist -> must return nil, never shift.
+            guard let eve = cal.date(from: DateComponents(year: year, month: month, day: day - 1, hour: 20, minute: 0)) else {
+                return false
+            }
+            return ClaudeCodeProvider.parseResetText(timeText, now: eve) == nil
+        }
     }
 
     @Test("BL-015 / INV-RESET-ROUNDTRIP: every reset time Claude can print (any zone, with or without year, minutes, comma form, narrow spaces) parses back to the exact minute")

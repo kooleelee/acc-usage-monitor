@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// BL-021: the app's own mark (same three arcs + spark as the app icon) instead of a generic system gauge.
     private let statusBarIcon: NSImage? = AppMark.menuBarImage
     private let statusBarFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-    private var lastStatusBarKey: String?
+    private var lastStatusBarState: (Bool, [MenuBarStripItem])?
     private var systemObservers: [NSObjectProtocol] = []
 
     // Orthogonal environment activity state (R3-07: lock screen / dark wake never falsely resume polling).
@@ -489,11 +489,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.setAccessibilityLabel(tooltip)
         }
 
-        let renderKey = "\(showPercent)|\(items)"
-        if !force && lastStatusBarKey == renderKey {
+        if !force, let last = lastStatusBarState, last.0 == showPercent, last.1 == items {
             return
         }
-        lastStatusBarKey = renderKey
+        lastStatusBarState = (showPercent, items)
 
         if showPercent && !items.isEmpty {
             // BL-019: provider marks + 5小时/每周 numbers coloured by tier replace the text summary.
@@ -531,7 +530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let lines = enabled.map { id -> String in
             let st = store.state(for: id)
             guard let group = st.snapshot?.groups.first(where: { !$0.windows.isEmpty }) else {
-                if let err = st.status.error { return "\(id.displayName)：\(err.menuSummary)" }
+                // `err.menuSummary` already includes the provider name (C-07, SU-01).
+                if let err = st.status.error { return err.menuSummary }
                 return "\(id.displayName)：读取中…"
             }
             let parts = group.windows.prefix(2).map { "\($0.shortLabel) \($0.remainingPercent)%" }.joined(separator: " · ")

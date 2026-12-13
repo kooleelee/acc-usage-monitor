@@ -120,8 +120,10 @@ public extension UsageStore {
                 if st.status.error != nil { return MenuBarStripItem(provider: id, content: .failed) }
                 return MenuBarStripItem(provider: id, content: .loading)
             }
-            guard let group = snapshot.groups.first, !group.windows.isEmpty else {
-                return MenuBarStripItem(provider: id, content: .unavailable)
+            // Match WidgetView and statusItemTooltip: pick the first non-empty group; when no window is displayable
+            // and the latest refresh failed, show `.failed` rather than `.unavailable` (INV-STRIP-CONSISTENCY, SU-02).
+            guard let group = snapshot.groups.first(where: { !$0.windows.isEmpty }) else {
+                return MenuBarStripItem(provider: id, content: st.status.error != nil ? .failed : .unavailable)
             }
             let isStale = st.status.error != nil
             let fiveHour = group.windows.first(where: \.isFiveHourWindow)

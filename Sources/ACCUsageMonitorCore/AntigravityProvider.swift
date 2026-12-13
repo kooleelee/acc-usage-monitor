@@ -25,22 +25,11 @@ public struct AntigravityProvider: UsageProvider, Sendable {
     }
 
     public func fetch() async throws -> ProviderSnapshot {
-        let resolved: ResolvedExecutable?
-        if allowTempExecutableForTesting, let custom = customExecutablePath {
-            if let valid = CLIEnvironment.validateExecutablePath(custom, allowTempForTesting: true) {
-                let parent = URL(fileURLWithPath: valid).deletingLastPathComponent().path
-                resolved = ResolvedExecutable(executablePath: valid, extraSafePathDirs: [parent])
-            } else {
-                resolved = nil
-            }
-        } else {
-            resolved = CLIEnvironment.findExecutableResolved(
-                named: "agy",
-                customPath: customExecutablePath
-            )
-        }
-
-        guard let resolved else {
+        guard let resolved = CLIEnvironment.resolveProviderExecutable(
+            named: "agy",
+            customPath: customExecutablePath,
+            allowTempForTesting: allowTempExecutableForTesting
+        ) else {
             throw ProviderError(
                 provider: .antigravity,
                 kind: .cliNotFound,
@@ -58,31 +47,11 @@ public struct AntigravityProvider: UsageProvider, Sendable {
                 currentDirectoryPath: ProcessRunner.neutralWorkingDirectory
             )
         } catch let err as ProcessRunnerError {
-            switch err {
-            case .timeout:
-                throw ProviderError(provider: .antigravity, kind: .timeout, userMessage: "读取 Antigravity 额度超时")
-            case .cancelled:
-                throw ProviderError(provider: .antigravity, kind: .cancelled, userMessage: "已取消 Antigravity 刷新")
-            case let .outputLimitExceeded(msg):
-                throw ProviderError(
-                    provider: .antigravity,
-                    kind: .outputLimitExceeded,
-                    userMessage: "Antigravity 输出超出安全上限",
-                    diagnosticDetail: msg
-                )
-            case let .launchFailed(detail):
-                throw ProviderError(
-                    provider: .antigravity,
-                    kind: .processFailed,
-                    userMessage: "无法启动 agy CLI",
-                    diagnosticDetail: detail
-                )
-            }
+            throw ProviderError.from(err, provider: .antigravity)
         }
 
         guard result.exitCode == 0 else {
-            let errText = String(data: result.stderr, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let errText = result.safeStderrText
             // If stderr is empty, try extracting structured JSON error field from stdout for accurate classification (R2-22).
             var detail = errText
             if detail.isEmpty, let outText = String(data: result.stdout, encoding: .utf8) {
@@ -256,10 +225,12 @@ public struct AntigravityProvider: UsageProvider, Sendable {
     static func extractLastJSONObject(from text: String) -> String? {
         let decoder = JSONDecoder()
 
-        // 1. Fast path: try decoding from each line starting with `{` (from last line upward).
+        // 1. Fast path: if the final non-empty line is itself a single-line JSON envelope, return it directly.
+        // Never return an earlier single-line log object (e.g. `{"status":"starting"}`) over a later pretty-printed
+        // multi-line JSON payload (BL-025, INV-PARSE-AGY): let Step 2 find all objects in order and pick the last.
         let lines = text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline)
-        for line in lines.reversed() {
-            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+        if let lastLine = lines.last {
+            let trimmedLine = lastLine.trimmingCharacters(in: .whitespaces)
             if trimmedLine.hasPrefix("{"), trimmedLine.hasSuffix("}"),
                let data = trimmedLine.data(using: .utf8),
                let env = try? decoder.decode(AgyUsageEnvelope.self, from: data),
@@ -308,13 +279,17 @@ public struct AntigravityProvider: UsageProvider, Sendable {
             idx = text.index(after: idx)
         }
 
-        // Validate candidates with JSONDecoder + hasPayload so non-JSON log braces never short-circuit Step 3 (R3-09).
-        for candidate in candidates.reversed() {
-            if let data = candidate.data(using: .utf8),
-               let env = try? decoder.decode(AgyUsageEnvelope.self, from: data),
-               env.hasPayload
-            {
-                return candidate
+        // Validate candidates with JSONDecoder + hasPayload. When `depth > 0` at EOF an unclosed `{` in a log line
+        // poisoned the remainder of the scan, so an earlier candidate (e.g. `{"status":"starting"}`) must NOT preempt
+        // Step 3 from finding the real JSON object at the end of `text` (BL-025, INV-PARSE-AGY).
+        if depth == 0 {
+            for candidate in candidates.reversed() {
+                if let data = candidate.data(using: .utf8),
+                   let env = try? decoder.decode(AgyUsageEnvelope.self, from: data),
+                   env.hasPayload
+                {
+                    return candidate
+                }
             }
         }
 
@@ -343,6 +318,16 @@ public struct AntigravityProvider: UsageProvider, Sendable {
                 }
                 if openIdx == utf8.startIndex { break }
                 searchEnd = openIdx
+            }
+        }
+        if depth > 0 {
+            for candidate in candidates.reversed() {
+                if let data = candidate.data(using: .utf8),
+                   let env = try? decoder.decode(AgyUsageEnvelope.self, from: data),
+                   env.hasPayload
+                {
+                    return candidate
+                }
             }
         }
         return nil

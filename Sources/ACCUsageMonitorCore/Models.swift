@@ -196,15 +196,49 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
         return shortLabel == "5小时" || shortLabel.lowercased() == "5h" || Self.labelMeansFiveHours(label)
     }
 
-    /// `5h` / `5小时` as a whole number: `15h`, `2.5h` and `25小时` are other windows (BL-020, INV-5H).
+    /// `5h` / `5小时` as a whole duration: `15h`, `2.5h`, `25小时`, `5h30m`, `5小时30分`, `v5h`, and `5hz` are not
+    /// 5-hour windows (BL-020 / BL-025, INV-5H).
     static func labelMeansFiveHours(_ label: String) -> Bool {
         let lower = label.lowercased()
         for marker in ["5h", "5小时"] {
             var start = lower.startIndex
             while let found = lower.range(of: marker, range: start..<lower.endIndex) {
-                guard found.lowerBound > lower.startIndex else { return true }
-                let previous = lower[lower.index(before: found.lowerBound)]
-                if !previous.isNumber && previous != "." { return true }
+                let leftOK: Bool
+                if found.lowerBound == lower.startIndex {
+                    leftOK = true
+                } else {
+                    let prev = lower[lower.index(before: found.lowerBound)]
+                    let isASCIILetter = prev.isASCII && prev.isLetter
+                    leftOK = !prev.isNumber && prev != "." && prev != "," && !isASCIILetter
+                }
+                let rightOK: Bool
+                if found.upperBound == lower.endIndex {
+                    rightOK = true
+                } else {
+                    let after = lower[found.upperBound...]
+                    let next = after.first!
+                    if marker == "5h" {
+                        if next.isNumber {
+                            rightOK = false
+                        } else if next.isASCII && next.isLetter {
+                            // Allow `5hr`, `5hrs`, `5hour`, `5hours` followed by a non-alphanumeric boundary.
+                            let allowedSuffixes = ["ours", "our", "rs", "r"]
+                            rightOK = allowedSuffixes.contains { suffix in
+                                guard after.hasPrefix(suffix) else { return false }
+                                let tailIdx = after.index(after.startIndex, offsetBy: suffix.count)
+                                guard tailIdx < after.endIndex else { return true }
+                                let tail = after[tailIdx]
+                                return !tail.isNumber && !(tail.isASCII && tail.isLetter)
+                            }
+                        } else {
+                            rightOK = true
+                        }
+                    } else {
+                        // `5小时`: reject `5小时30分` / `5小时半` while keeping `5小时额度` / `5小时 窗口`.
+                        rightOK = !next.isNumber && next != "半"
+                    }
+                }
+                if leftOK && rightOK { return true }
                 start = lower.index(after: found.lowerBound)
             }
         }
@@ -238,7 +272,12 @@ public struct QuotaGroup: Codable, Identifiable, Equatable, Sendable {
         let id = try c.decode(String.self, forKey: .id)
         let title = try c.decode(String.self, forKey: .title)
         let shortTitle = try c.decodeIfPresent(String.self, forKey: .shortTitle)
-        let windows = try c.decode([QuotaWindow].self, forKey: .windows)
+        var arr = try c.nestedUnkeyedContainer(forKey: .windows)
+        var windows: [QuotaWindow] = []
+        windows.reserveCapacity(min(arr.count ?? Sanitizer.maxWindowsPerGroup, Sanitizer.maxWindowsPerGroup))
+        while !arr.isAtEnd && windows.count < Sanitizer.maxWindowsPerGroup {
+            windows.append(try arr.decode(QuotaWindow.self))
+        }
         self.init(id: id, title: title, shortTitle: shortTitle, windows: windows)
     }
 
@@ -270,8 +309,19 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let providerID = try c.decode(ProviderID.self, forKey: .providerID)
-        let badges = try c.decodeIfPresent([ProviderBadge].self, forKey: .badges) ?? []
-        let groups = try c.decode([QuotaGroup].self, forKey: .groups)
+        var badges: [ProviderBadge] = []
+        if var bArr = try? c.nestedUnkeyedContainer(forKey: .badges) {
+            badges.reserveCapacity(min(bArr.count ?? 6, 6))
+            while !bArr.isAtEnd && badges.count < 6 {
+                badges.append(try bArr.decode(ProviderBadge.self))
+            }
+        }
+        var gArr = try c.nestedUnkeyedContainer(forKey: .groups)
+        var groups: [QuotaGroup] = []
+        groups.reserveCapacity(min(gArr.count ?? Sanitizer.maxGroupsPerProvider, Sanitizer.maxGroupsPerProvider))
+        while !gArr.isAtEnd && groups.count < Sanitizer.maxGroupsPerProvider {
+            groups.append(try gArr.decode(QuotaGroup.self))
+        }
         let fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
         self.init(providerID: providerID, badges: badges, groups: groups, fetchedAt: fetchedAt)
     }
@@ -341,6 +391,30 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             return "\(provider.displayName)：已暂停自动查询，更新后点「立即刷新」重试"
         default:
             return messageWithProviderName
+        }
+    }
+
+    /// Maps a low-level `ProcessRunnerError` to a provider-specific `ProviderError` (shared by CLI providers).
+    static func from(_ err: ProcessRunnerError, provider: ProviderID, cliNoun: String = "CLI") -> ProviderError {
+        switch err {
+        case .timeout:
+            return ProviderError(provider: provider, kind: .timeout, userMessage: "读取 \(provider.displayName) 额度超时")
+        case .cancelled:
+            return ProviderError(provider: provider, kind: .cancelled, userMessage: "已取消 \(provider.displayName) 刷新")
+        case let .outputLimitExceeded(msg):
+            return ProviderError(
+                provider: provider,
+                kind: .outputLimitExceeded,
+                userMessage: "\(provider.displayName) 输出超出安全上限",
+                diagnosticDetail: msg
+            )
+        case let .launchFailed(detail):
+            return ProviderError(
+                provider: provider,
+                kind: .processFailed,
+                userMessage: "无法启动 \(provider.cliName) \(cliNoun)",
+                diagnosticDetail: detail
+            )
         }
     }
 
@@ -560,74 +634,128 @@ public enum Sanitizer {
     /// diagnostic words (`invalid_token: expired`), the safe direction (see B19-OVERMASK).
     private static let bareKeyStart = ""
 
-    private static let redactionRules: [(NSRegularExpression, String)] = {
+    /// Compact bitmask of ASCII characters present in a string (computed in one UTF-8 byte pass).
+    private struct ScanBits: OptionSet {
+        let rawValue: UInt16
+        static let colon       = ScanBits(rawValue: 1 << 0)
+        static let equals      = ScanBits(rawValue: 1 << 1)
+        static let doubleQuote = ScanBits(rawValue: 1 << 2)
+        static let singleQuote = ScanBits(rawValue: 1 << 3)
+        static let backslash   = ScanBits(rawValue: 1 << 4)
+        static let openBracket = ScanBits(rawValue: 1 << 5)
+        static let question    = ScanBits(rawValue: 1 << 6)
+        static let amp         = ScanBits(rawValue: 1 << 7)
+        static let at          = ScanBits(rawValue: 1 << 8)
+        static let dot         = ScanBits(rawValue: 1 << 9)
+        static let slash       = ScanBits(rawValue: 1 << 10)
+        static let dash        = ScanBits(rawValue: 1 << 11)
+        static let keySep: ScanBits = [.colon, .equals]
+
+        static func scan(_ utf8: String.UTF8View) -> (bits: ScanBits, isPureASCII: Bool) {
+            var bits: ScanBits = []
+            var ascii = true
+            for b in utf8 {
+                if b >= 0x80 { ascii = false; continue }
+                switch b {
+                case 0x3A: bits.insert(.colon)
+                case 0x3D: bits.insert(.equals)
+                case 0x22: bits.insert(.doubleQuote)
+                case 0x27: bits.insert(.singleQuote)
+                case 0x5C: bits.insert(.backslash)
+                case 0x5B: bits.insert(.openBracket)
+                case 0x3F: bits.insert(.question)
+                case 0x26: bits.insert(.amp)
+                case 0x40: bits.insert(.at)
+                case 0x2E: bits.insert(.dot)
+                case 0x2F: bits.insert(.slash)
+                case 0x2D: bits.insert(.dash)
+                default: break
+                }
+            }
+            return (bits, ascii)
+        }
+    }
+
+    /// Exact necessary-condition group for a redaction regex (BL-025).
+    private enum RedactionGate {
+        case auth(ScanBits), responseDigest, bearer, basic
+        case cookie(ScanBits), apiKeyHeader(ScanBits)
+        case literal(String, caseInsensitive: Bool, ScanBits)
+        case secretKey(ScanBits, anyOf: ScanBits = []), genericKey
+        case proxyURL, email
+    }
+
+    private static let redactionRules: [(NSRegularExpression, String, RedactionGate)] = {
         let allKeys = "(?:" + keyPrefix + ")(?:" + namedSecretKeys + "|" + genericSecretKeys + ")"
         let bareAll = bareKeyStart + "(?:" + namedSecretKeys + "|" + genericSecretKeys + ")"
         let bareNamed = bareKeyStart + "(?:" + namedSecretKeys + ")"
         let bareGeneric = bareKeyStart + "(?:" + genericSecretKeys + ")"
-        let specs: [(String, String)] = [
+        let specs: [(String, String, RedactionGate)] = [
             // Go http.Header bracketed format: map[Authorization:[Bearer <tok>]] / Proxy-Authorization:[Basic <b64>] (V-02)
-            (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*\[(?:[A-Za-z0-9._\-]+\s+)?)[^\]\s,;\"']{6,}"#, "$1[REDACTED]"),
-            // Double-quoted JSON Authorization / Proxy-Authorization (allows JSON escapes like \/ and \u0026, V-02)
-            (#"(?i)((?<!\\)\"(?:authorization|proxy-authorization)\"\s*[:=]\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*\[(?:[A-Za-z0-9._\-]+\s+)?)[^\]\s,;\"']{6,}"#, "$1[REDACTED]", .auth(.openBracket)),
+            // Double-quoted Authorization / Proxy-Authorization (key quotes optional to align with Cookie/x-api-key, PC-01)
+            (#"(?i)((?<!\\)\"?(?:authorization|proxy-authorization)\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .auth(.doubleQuote)),
             // Nested escaped double-quoted \"Authorization\":\"...\" (whole closing \" optional to prevent tail leak, V-02).
             // All 4 nested clusters tokenize \\\\ (escaped backslash) and \\\" (escaped quote inside the value) first,
             // so an inner quote never acts as the closing \" and leaks the tail (F-02).
-            (#"(?i)(\\\"(?:authorization|proxy-authorization)\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
-            // Single-quoted 'Authorization': '...' (Python/JS dict logs, V-02)
-            (#"(?i)('(?:authorization|proxy-authorization)'\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            (#"(?i)(\\\"(?:authorization|proxy-authorization)\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2", .auth([.backslash, .doubleQuote])),
+            // Single-quoted Authorization / Proxy-Authorization (key quotes optional, V-02, PC-01)
+            (#"(?i)('?(?:authorization|proxy-authorization)'?\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .auth(.singleQuote)),
             // Unquoted Authorization / Proxy-Authorization headers (exclude [ ] so Go bracketed headers aren't corrupted, R3-04, V-02)
-            (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._\-]+\s+)?)[^\s,;\"'\[\]]{6,}"#, "$1[REDACTED]"),
+            (#"(?i)((?:authorization|proxy-authorization)\s*[:=]\s*(?:[A-Za-z0-9._\-]+\s+)?)[^\s,;\"'\[\]]{6,}"#, "$1[REDACTED]", .auth([])),
             // HTTP Digest response hex digest (R4-08)
-            (#"(?i)(\bresponse\s*=\s*\\?\"?)[0-9a-fA-F]{16,}(\\?\"?)"#, "$1[REDACTED]$2"),
-            (#"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"#, "$1[REDACTED]"),
-            (#"(?i)(basic\s+)[A-Za-z0-9+/=]{8,}"#, "$1[REDACTED]"),
+            (#"(?i)(\bresponse\s*=\s*\\?\"?)[0-9a-fA-F]{16,}(\\?\"?)"#, "$1[REDACTED]$2", .responseDigest),
+            (#"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"#, "$1[REDACTED]", .bearer),
+            (#"(?i)(basic\s+)[A-Za-z0-9+/=]{8,}"#, "$1[REDACTED]", .basic),
             // Double-quoted Cookie / Set-Cookie (allows \u0026 and \/ escapes, V-02)
-            (#"(?i)((?<!\\)\"?(?:set-)?cookie\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            (#"(?i)((?<!\\)\"?(?:set-)?cookie\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .cookie(.doubleQuote)),
             // Nested escaped Cookie / Set-Cookie (R4-08, V-02)
-            (#"(?i)(\\\"(?:set-)?cookie\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
-            // Single-quoted 'Cookie': '...' (V-02)
-            (#"(?i)('(?:set-)?cookie'\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            (#"(?i)(\\\"(?:set-)?cookie\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2", .cookie([.backslash, .doubleQuote])),
+            // Single-quoted Cookie / Set-Cookie (key quotes optional, V-02, PC-01)
+            (#"(?i)('?(?:set-)?cookie'?\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .cookie(.singleQuote)),
             // Bounded unquoted Cookie / Set-Cookie rule that does NOT swallow trailing diagnostic tokens (R3-04)
-            (#"(?i)((?:set-)?cookie\s*[:=]\s*)[^\s,;\"']+(?:\s*;\s*[A-Za-z0-9._\-]+=[^\s,;\"']*)*"#, "$1[REDACTED]"),
+            (#"(?i)((?:set-)?cookie\s*[:=]\s*)[^\s,;\"']+(?:\s*;\s*[A-Za-z0-9._\-]+=[^\s,;\"']*)*"#, "$1[REDACTED]", .cookie([])),
             // Double-quoted API key headers (allows JSON escapes like \/ and \u0026, RSEC-01)
-            (#"(?i)((?<!\\)\"?(?:x-api-key|x-goog-api-key|api-key)\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
+            (#"(?i)((?<!\\)\"?(?:x-api-key|x-goog-api-key|api-key)\"?\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .apiKeyHeader(.doubleQuote)),
             // Nested escaped double-quoted \"x-api-key\":\"...\" (whole closing \" optional, RSEC-01)
-            (#"(?i)(\\\"(?:x-api-key|x-goog-api-key|api-key)\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
+            (#"(?i)(\\\"(?:x-api-key|x-goog-api-key|api-key)\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2", .apiKeyHeader([.backslash, .doubleQuote])),
             // Single-quoted API key headers (V-02)
-            (#"(?i)('?(?:x-api-key|x-goog-api-key|api-key)'?\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            (#"(?i)('?(?:x-api-key|x-goog-api-key|api-key)'?\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .apiKeyHeader(.singleQuote)),
             // Unquoted API key headers (R3-04, R4-08)
-            (#"(?i)(\\?\"?(?:x-api-key|x-goog-api-key|api-key)\\?\"?\s*[:=]\s*\\?\"?)[^\s,;\"'\\]{6,}"#, "$1[REDACTED]"),
+            (#"(?i)(\\?\"?(?:x-api-key|x-goog-api-key|api-key)\\?\"?\s*[:=]\s*\\?\"?)[^\s,;\"'\\]{6,}"#, "$1[REDACTED]", .apiKeyHeader([])),
             // Google OAuth2 access & refresh tokens
-            (#"ya29\.[A-Za-z0-9._\-]{12,}"#, "[REDACTED_OAUTH]"),
-            (#"1//[0-9A-Za-z_\-]{16,}"#, "[REDACTED_REFRESH]"),
+            (#"ya29\.[A-Za-z0-9._\-]{12,}"#, "[REDACTED_OAUTH]", .literal("ya29.", caseInsensitive: false, .dot)),
+            (#"1//[0-9A-Za-z_\-]{16,}"#, "[REDACTED_REFRESH]", .literal("1//", caseInsensitive: false, .slash)),
             // OpenAI / Google API keys / full & truncated 2-segment JWTs (R3-04)
-            (#"(?i)sk-[A-Za-z0-9_\-]{12,}"#, "[REDACTED_KEY]"),
-            (#"AIza[0-9A-Za-z_\-]{20,}"#, "[REDACTED_KEY]"),
-            (#"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]{6,})?"#, "[REDACTED_JWT]"),
-            // Double-quoted JSON sensitive keys (allows \/ and \u0026 escapes, V-02)
-            (#"(?i)((?<!\\)\""# + allKeys + #"\"\s*:\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2"),
-            // Nested escaped JSON sensitive keys (whole closing \" optional, R3-04, R4-08, V-02)
-            (#"(?i)(\\\""# + allKeys + #"\\\"\s*:\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2"),
-            // Single-quoted JSON/dict sensitive keys (V-02)
-            (#"(?i)('"# + allKeys + #"'\s*:\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
-            // Query parameters (expanded token/secret names, R4-08)
-            (#"(?i)([?&](?:key|"# + allKeys + #")=)[^&\s\"']+"#, "$1[REDACTED]"),
+            (#"(?i)sk-[A-Za-z0-9_\-]{12,}"#, "[REDACTED_KEY]", .literal("sk-", caseInsensitive: true, .dash)),
+            (#"AIza[0-9A-Za-z_\-]{20,}"#, "[REDACTED_KEY]", .literal("AIza", caseInsensitive: false, [])),
+            (#"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]{6,})?"#, "[REDACTED_JWT]", .literal("eyJ", caseInsensitive: false, .dot)),
+            // Double-quoted JSON/logfmt sensitive keys (allows \/ and \u0026 escapes, `:` or `=`, V-02, PC-01)
+            (#"(?i)((?<!\\)\""# + allKeys + #"\"\s*[:=]\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .secretKey(.doubleQuote)),
+            // Nested escaped JSON sensitive keys (whole closing \" optional, `:` or `=`, R3-04, R4-08, V-02, PC-01)
+            (#"(?i)(\\\""# + allKeys + #"\\\"\s*[:=]\s*\\\")(?:\\\\\\\\|\\\\\\\"|\\\\|\\(?!\")|[^\"\\])+(\\\")?"#, "$1[REDACTED]$2", .secretKey([.backslash, .doubleQuote])),
+            // Single-quoted JSON/dict sensitive keys (`:` or `=`, V-02, PC-01)
+            (#"(?i)('"# + allKeys + #"'\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .secretKey(.singleQuote)),
+            // Query parameters (expanded token/secret names, R4-08; also matches Go JSON-escaped `\u0026`, BL-025).
+            (#"(?i)((?:[?&]|\\u0026)(?:key|"# + allKeys + #")=)(?:\\(?!u0026|\")|[^&\s\"'\\])+"#, "$1[REDACTED]", .secretKey(.equals, anyOf: [.question, .amp, .backslash])),
+            // Double-quoted bare named key="value" pairs (slog/logfmt/Rust Debug with spaces or punctuation, PC-01).
+            // Scoped to `bareNamed` only so generic `token="expired"` diagnostics stay untouched.
+            (#"(?i)("# + bareNamed + #"\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .secretKey(.doubleQuote)),
             // Single-quoted bare key='value' pairs (V-02)
-            (#"(?i)("# + bareAll + #"\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2"),
+            (#"(?i)("# + bareAll + #"\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .secretKey(.singleQuote)),
             // Bare sensitive key=value / key: value pairs in CLI/HTTP logs (R4-08). Explicit names mask values >= 6 chars;
             // the generic `token` / `secret` need >= 12 chars and skip pure numbers (`input_token: 123456789012`).
-            (#"(?i)("# + bareNamed + #"\s*[:=]\s*\\?\"?)[^\s,&;\"'\\]{6,}"#, "$1[REDACTED]"),
-            (#"(?i)("# + bareGeneric + #"\s*[:=]\s*\\?\"?)(?![0-9]+(?:[\s,&;\"'\\]|$))[^\s,&;\"'\\]{12,}"#, "$1[REDACTED]"),
+            (#"(?i)("# + bareNamed + #"\s*[:=]\s*\\?\"?)[^\s,&;\"'\\]{6,}"#, "$1[REDACTED]", .secretKey([])),
+            (#"(?i)("# + bareGeneric + #"\s*[:=]\s*\\?\"?)(?![0-9]+(?:[\s,&;\"'\\]|$))[^\s,&;\"'\\]{12,}"#, "$1[REDACTED]", .genericKey),
             // HTTP(S) & SOCKS (4/4a/5/5h) proxy URLs with credentials (R3-04, R4-08)
-            (#"(?i)((?:https?|socks(?:4a?|5h?))://)[^\s/]+@"#, "$1[REDACTED]@"),
+            (#"(?i)((?:https?|socks(?:4a?|5h?))://)[^\s/]+@"#, "$1[REDACTED]@", .proxyURL),
             // Emails. Bounded parts (RFC 5321: local <= 64, domain <= 253) keep the scan linear on long runs of
             // letters/digits (S-EMAIL); no lookbehind, so an over-long local part is still masked up to its last 64 chars.
-            (#"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"#, "[REDACTED_EMAIL]")
+            (#"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,63}"#, "[REDACTED_EMAIL]", .email)
         ]
-        return specs.compactMap { pattern, template in
+        return specs.compactMap { pattern, template, gate in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-            return (regex, template)
+            return (regex, template, gate)
         }
     }()
 
@@ -640,22 +768,72 @@ public enum Sanitizer {
     /// The result is a fixed point: sanitizing it again changes nothing (BL-020, INV-TEXT-4).
     public static func sanitizeText(_ input: String, maxLength: Int) -> String {
         guard maxLength > 0, !input.isEmpty else { return "" }
-        // One pass can glue a combining mark, ZWJ or prepend mark onto a space it just emitted (`a \u{7F}\u{301}`
-        // becomes `a` + a space-with-accent cluster), so passes repeat until nothing changes. After the first pass
-        // every pass only removes scalars, so this always ends — normally after one extra, unchanged pass.
-        var current = sanitizePass(stripANSI(input), maxLength: maxLength)
-        while true {
-            let next = sanitizePass(current, maxLength: maxLength)
+        // Fast path: pure ASCII without ESC avoids ANSI regexes and Unicode grapheme iteration completely (BL-025).
+        // By UAX #29, printable ASCII (0x20...0x7E) never merges into adjacent clusters, so one UTF-8 pass is exact
+        // and already a fixed point.
+        let utf8 = input.utf8
+        var allASCII = true
+        var isAlreadyClean = utf8.count <= maxLength
+        var prevSpace = true
+        var lastByte: UInt8 = 0
+        for b in utf8 {
+            if b >= 0x80 || b == 0x1B {
+                allASCII = false
+                break
+            }
+            if isAlreadyClean {
+                if b < 0x20 || b == 0x7F {
+                    isAlreadyClean = false
+                } else if b == 0x20 {
+                    if prevSpace { isAlreadyClean = false }
+                    prevSpace = true
+                } else {
+                    prevSpace = false
+                }
+                lastByte = b
+            }
+        }
+        if allASCII {
+            if isAlreadyClean && lastByte != 0x20 { return input }
+            var out: [UInt8] = []
+            out.reserveCapacity(min(utf8.count, maxLength))
+            var lastWasSpace = true
+            for b in utf8 {
+                if out.count >= maxLength { break }
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    if !lastWasSpace {
+                        out.append(0x20)
+                        lastWasSpace = true
+                    }
+                } else if b >= 0x21 && b <= 0x7E {
+                    out.append(b)
+                    lastWasSpace = false
+                }
+            }
+            if out.last == 0x20 { out.removeLast() }
+            return String(decoding: out, as: UTF8.self)
+        }
+
+        // General Unicode path: one pass can glue a combining mark, ZWJ or Prepend mark (e.g. U+0600) onto an
+        // adjacent space (`a \u{7F}\u{301}` or `%\u{0600}\n`), so repeat until fixed point whenever any non-ASCII
+        // character co-occurs with a space or deleted control.
+        var (current, isFixedPoint) = sanitizePass(stripANSI(input), maxLength: maxLength)
+        while !isFixedPoint {
+            let (next, nextFixed) = sanitizePass(current, maxLength: maxLength)
             if next == current { return current }
             current = next
+            isFixedPoint = nextFixed
         }
+        return current
     }
 
-    private static func sanitizePass(_ withoutANSI: String, maxLength: Int) -> String {
+    private static func sanitizePass(_ withoutANSI: String, maxLength: Int) -> (String, Bool) {
         var cleaned = ""
-        cleaned.reserveCapacity(min(withoutANSI.count, maxLength))
+        cleaned.reserveCapacity(min(withoutANSI.utf8.count, maxLength))
         var count = 0
         var lastWasSpace = true // skips leading whitespace so maxLength isn't wasted (R2-05)
+        var sawNonASCII = false
+        var sawSpaceOrControl = false
 
         for ch in withoutANSI {
             if count >= maxLength { break }
@@ -674,13 +852,17 @@ public enum Sanitizer {
                     || v == 0x200E || v == 0x200F || v == 0x061C
                 {
                     isForbiddenControl = true
+                } else if v > 0x7E {
+                    sawNonASCII = true
                 }
             }
 
             if isForbiddenControl {
+                sawSpaceOrControl = true
                 continue
             }
             if isWhitespaceCluster {
+                sawSpaceOrControl = true
                 if !lastWasSpace {
                     cleaned.append(" ")
                     count += 1
@@ -697,7 +879,7 @@ public enum Sanitizer {
         if cleaned.last == " " {
             cleaned.removeLast()
         }
-        return cleaned
+        return (cleaned, !(sawNonASCII && sawSpaceOrControl))
     }
 
     public static func stripANSI(_ input: String) -> String {
@@ -734,51 +916,153 @@ public enum Sanitizer {
     /// separators the rules rely on. ZWJ, variation selectors and tags survive after non-ASCII text, where they build
     /// emoji, but go after ASCII, where they could only split a key.
     static func removingInvisibleScalars(_ text: String) -> String {
+        // Fast path: pure printable ASCII + tab/LF/CR has zero controls, BiDi, or default-ignorable scalars (BL-025).
+        var allSafeASCII = true
+        for b in text.utf8 {
+            if !((b >= 0x20 && b <= 0x7E) || b == 0x09 || b == 0x0A || b == 0x0D) {
+                allSafeASCII = false
+                break
+            }
+        }
+        if allSafeASCII { return text }
+
+        let scalars = text.unicodeScalars
         var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count)
         var previousIsASCII = true
-        let scalars = Array(text.unicodeScalars)
-        for (index, scalar) in scalars.enumerated() {
+        var idx = scalars.startIndex
+        while idx < scalars.endIndex {
+            let scalar = scalars[idx]
+            let nextIdx = scalars.index(after: idx)
             let v = scalar.value
             // Keycap emoji (`1️⃣`): digit/#/* + VS16 + U+20E3. The selector follows ASCII but builds an emoji here.
-            if v == 0xFE0F, index + 1 < scalars.count, scalars[index + 1].value == 0x20E3 {
+            if v == 0xFE0F, nextIdx < scalars.endIndex, scalars[nextIdx].value == 0x20E3 {
                 out.append(scalar)
+                idx = nextIdx
                 continue
             }
             let isControl = (v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D) || v == 0x7F || (0x80...0x9F).contains(v)
             let isBiDi = (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0x200E || v == 0x200F || v == 0x061C
             let buildsEmoji = v == 0x200D || (0xFE00...0xFE0F).contains(v) || (0xE0020...0xE007F).contains(v)
-            if isControl || isBiDi { continue }
-            if scalar.properties.isDefaultIgnorableCodePoint && (!buildsEmoji || previousIsASCII) { continue }
+            if isControl || isBiDi {
+                idx = nextIdx
+                continue
+            }
+            if scalar.properties.isDefaultIgnorableCodePoint && (!buildsEmoji || previousIsASCII) {
+                idx = nextIdx
+                continue
+            }
             out.append(scalar)
             previousIsASCII = scalar.isASCII
+            idx = nextIdx
         }
         return String(out)
     }
 
     public static func redactSensitiveInfo(_ input: String, maxLength: Int = 280) -> String {
         var text = removingInvisibleScalars(stripANSI(input))
-        if text.count > maxRedactionInputLength {
-            text = String(text.prefix(maxRedactionInputLength))
-            // The cut can split a secret below a rule's minimum length (6–12 characters), which the rules then miss.
-            // Drop the cut-off word so no fragment survives (BL-020, INV-REDACT-CUT). With no whitespace at all there
-            // is no safe cut: any shorter prefix could end inside a key, so show a fixed note instead (QUAL-20-01).
-            guard let lastBreak = text.lastIndex(where: isRedactionBreak) else { return omittedUnbrokenOutput }
-            text = String(text[..<lastBreak])
+        // `text.count <= text.utf8.count` always holds, so check O(1) UTF-8 byte length before walking graphemes.
+        if text.utf8.count > maxRedactionInputLength {
+            let isPureASCII = text.utf8.allSatisfy { $0 < 0x80 }
+            if isPureASCII {
+                // Pure ASCII: 1 UTF-8 byte == 1 Character, so slicing at `maxRedactionInputLength` is O(1).
+                let utf8 = text.utf8
+                let cutIdx = utf8.index(utf8.startIndex, offsetBy: maxRedactionInputLength)
+                var breakIdx = cutIdx
+                var foundBreak = false
+                while breakIdx > utf8.startIndex {
+                    let prev = utf8.index(before: breakIdx)
+                    let b = utf8[prev]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                        breakIdx = prev
+                        foundBreak = true
+                        break
+                    }
+                    breakIdx = prev
+                }
+                guard foundBreak else { return omittedUnbrokenOutput }
+                text = String(text[..<breakIdx])
+            } else if let cutIdx = text.index(text.startIndex, offsetBy: maxRedactionInputLength, limitedBy: text.endIndex),
+                      cutIdx < text.endIndex
+            {
+                text = String(text[..<cutIdx])
+                guard let lastBreak = text.lastIndex(where: isRedactionBreak) else { return omittedUnbrokenOutput }
+                text = String(text[..<lastBreak])
+            }
         }
+        // Trim leading/trailing ASCII whitespace before regexes: none of the rules depend on outer whitespace,
+        // and whitespace-padded 64KB inputs collapse immediately here (BL-025).
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        text = trimmed
+
         // Case-insensitive home path redaction for APFS (R2-07).
         let home = NSHomeDirectory()
-        if !home.isEmpty {
+        if !home.isEmpty && text.range(of: home, options: .caseInsensitive) != nil {
             text = text.replacingOccurrences(of: home, with: "~", options: .caseInsensitive)
         }
-        if let userDirRegex {
-            let range = NSRange(text.startIndex..., in: text)
-            text = userDirRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "/Users/[USER]")
+
+        // Single UTF-8 punctuation scan + single NSMutableString bridge (BL-025).
+        let (bits, _) = ScanBits.scan(text.utf8)
+        let mutable = NSMutableString(string: text)
+        let hasKeySep = !bits.isDisjoint(with: .keySep)
+
+        @inline(__always) func hasCI(_ needle: String) -> Bool {
+            mutable.range(of: needle, options: .caseInsensitive).location != NSNotFound
         }
-        for (regex, template) in redactionRules {
-            let range = NSRange(text.startIndex..., in: text)
-            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
+        @inline(__always) func hasCS(_ needle: String) -> Bool {
+            mutable.range(of: needle).location != NSNotFound
         }
-        return sanitizeText(text, maxLength: maxLength)
+
+        if bits.contains(.slash), let userDirRegex, hasCI("/users/") {
+            userDirRegex.replaceMatches(in: mutable, range: NSRange(location: 0, length: mutable.length), withTemplate: "/Users/[USER]")
+        }
+
+        var checkedAuth: Bool?, checkedCookie: Bool?, checkedApiKeyDash: Bool?
+        var checkedSecretKey: Bool?, checkedGenericKey: Bool?
+
+        func hasAuth() -> Bool {
+            if let v = checkedAuth { return v }
+            let v = hasKeySep && hasCI("authorization"); checkedAuth = v; return v
+        }
+        func hasCookie() -> Bool {
+            if let v = checkedCookie { return v }
+            let v = hasKeySep && hasCI("cookie"); checkedCookie = v; return v
+        }
+        func hasApiKeyDash() -> Bool {
+            if let v = checkedApiKeyDash { return v }
+            let v = hasKeySep && bits.contains(.dash) && hasCI("api-key"); checkedApiKeyDash = v; return v
+        }
+        func hasGenericKey() -> Bool {
+            if let v = checkedGenericKey { return v }
+            let v = hasKeySep && (hasCI("token") || hasCI("secret")); checkedGenericKey = v; return v
+        }
+        func hasSecretKey() -> Bool {
+            if let v = checkedSecretKey { return v }
+            let v = hasKeySep && (hasGenericKey() || hasCI("key") || hasCI("password")); checkedSecretKey = v; return v
+        }
+
+        for (regex, template, gate) in redactionRules {
+            let shouldRun: Bool
+            switch gate {
+            case let .auth(req): shouldRun = bits.isSuperset(of: req) && hasAuth()
+            case .responseDigest: shouldRun = bits.contains(.equals) && hasCI("response")
+            case .bearer: shouldRun = hasCI("bearer")
+            case .basic: shouldRun = hasCI("basic")
+            case let .cookie(req): shouldRun = bits.isSuperset(of: req) && hasCookie()
+            case let .apiKeyHeader(req): shouldRun = bits.isSuperset(of: req) && hasApiKeyDash()
+            case let .literal(lit, ci, req): shouldRun = bits.isSuperset(of: req) && (ci ? hasCI(lit) : hasCS(lit))
+            case let .secretKey(req, anyOf):
+                shouldRun = bits.isSuperset(of: req) && (anyOf.isEmpty || !bits.isDisjoint(with: anyOf)) && hasSecretKey()
+            case .genericKey: shouldRun = hasGenericKey()
+            case .proxyURL: shouldRun = bits.isSuperset(of: [.at, .colon, .slash]) && hasCS("://")
+            case .email: shouldRun = bits.isSuperset(of: [.at, .dot])
+            }
+            if shouldRun {
+                regex.replaceMatches(in: mutable, range: NSRange(location: 0, length: mutable.length), withTemplate: template)
+            }
+        }
+        return sanitizeText(mutable as String, maxLength: maxLength)
     }
 }
 
@@ -801,12 +1085,13 @@ public enum QuotaFormatter {
         case .unknown:
             return "重置时间未知"
         case let .scheduled(date):
+            let rawDelta = date.timeIntervalSince(now)
             guard Sanitizer.isValidEpoch(date.timeIntervalSince1970),
-                  let delta = safeDeltaSeconds(date.timeIntervalSince(now))
+                  let delta = safeDeltaSeconds(rawDelta)
             else {
                 return "重置时间未知"
             }
-            if delta <= 0 {
+            if rawDelta <= 0 {
                 return "即将重置"
             }
             let days = delta / 86_400
@@ -830,12 +1115,13 @@ public enum QuotaFormatter {
         case .unknown:
             return "--"
         case let .scheduled(date):
+            let rawDelta = date.timeIntervalSince(now)
             guard Sanitizer.isValidEpoch(date.timeIntervalSince1970),
-                  let delta = safeDeltaSeconds(date.timeIntervalSince(now))
+                  let delta = safeDeltaSeconds(rawDelta)
             else {
                 return "--"
             }
-            if delta <= 0 {
+            if rawDelta <= 0 {
                 return "Now"
             }
             let days = delta / 86_400

@@ -22,6 +22,20 @@ public struct ProcessResult: Sendable {
     public let exitCode: Int32
     public let stdout: Data
     public let stderr: Data
+    public let stderrTruncated: Bool
+
+    public init(exitCode: Int32, stdout: Data, stderr: Data, stderrTruncated: Bool = false) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.stderrTruncated = stderrTruncated
+    }
+
+    /// Decodes `stderr`, dropping any cut-off trailing token when the 16 KB stderr cap truncated the stream
+    /// so a split secret fragment can never survive below redaction's minimum length (B20-STDERRCUT).
+    public var safeStderrText: String {
+        BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
+    }
 }
 
 /// Thread-safe bounded byte accumulator backed by OSAllocatedUnfairLock (macOS 13+).
@@ -59,8 +73,50 @@ public final class BoundedDataBuffer: Sendable {
         }
     }
 
+    /// Appends up to `maxBytes` directly from a byte slice without intermediate `Data` allocation.
+    @discardableResult
+    func append(_ slice: ArraySlice<UInt8>) -> Bool {
+        guard !slice.isEmpty else { return false }
+        return state.withLock { s in
+            let remaining = maxBytes - s.data.count
+            if remaining <= 0 {
+                s.exceeded = true
+                return true
+            }
+            if slice.count > remaining {
+                s.data.append(contentsOf: slice.prefix(remaining))
+                s.exceeded = true
+                return true
+            }
+            s.data.append(contentsOf: slice)
+            return false
+        }
+    }
+
     public func snapshot() -> (data: Data, exceeded: Bool) {
         state.withLock { ($0.data, $0.exceeded) }
+    }
+
+    /// Decodes captured bytes safely; if truncated at the cap, drops the incomplete trailing token (B20-STDERRCUT).
+    func safeUTF8Text() -> String {
+        let snap = snapshot()
+        return Self.safeUTF8Text(from: snap.data, truncated: snap.exceeded)
+    }
+
+    static func safeUTF8Text(from data: Data, truncated: Bool) -> String {
+        guard !data.isEmpty else { return "" }
+        let text = String(decoding: data, as: UTF8.self)
+        guard truncated else {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let lastBreak = text.lastIndex(where: { ch in
+            ch.unicodeScalars.contains { s in
+                s.value == 0x20 || s.value == 0x09 || s.value == 0x0A || s.value == 0x0D || s.value == 0x2028 || s.value == 0x2029
+            }
+        }) else {
+            return Sanitizer.omittedUnbrokenOutput
+        }
+        return String(text[..<lastBreak]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -332,7 +388,7 @@ public enum ProcessRunner {
 
         // Single-threaded Darwin.poll() loop over both pipes before waitUntilExit() (R4-06).
         // Eliminates async readabilityHandler vs close() fd races while bounding post-exit grandchild drain.
-        var readBuf = [UInt8](repeating: 0, count: 4096)
+        var readBuf = [UInt8](repeating: 0, count: 16_384)
         var postExitDeadline: TimeInterval?
 
         while stdoutFD >= 0 || stderrFD >= 0 {
@@ -385,7 +441,7 @@ public enum ProcessRunner {
             if let sIdx = stdoutIndex, pfds[sIdx].revents != 0 {
                 let n = Darwin.read(stdoutFD, &readBuf, readBuf.count)
                 if n > 0 {
-                    if stdoutBuffer.append(Data(readBuf[0..<n])) {
+                    if stdoutBuffer.append(readBuf[0..<n]) {
                         terminationGuard.abort(reason: .outputLimitExceeded)
                         break
                     }
@@ -397,7 +453,7 @@ public enum ProcessRunner {
             if let eIdx = stderrIndex, pfds[eIdx].revents != 0 {
                 let n = Darwin.read(stderrFD, &readBuf, readBuf.count)
                 if n > 0 {
-                    let exceeded = stderrBuffer.append(Data(readBuf[0..<n]))
+                    let exceeded = stderrBuffer.append(readBuf[0..<n])
                     if exceeded && !process.isRunning {
                         stderrFD = -1
                     }
@@ -430,10 +486,12 @@ public enum ProcessRunner {
             if out.exceeded {
                 throw ProcessRunnerError.outputLimitExceeded("输出超过 \(maxStdoutBytes) 字节上限")
             }
+            let err = stderrBuffer.snapshot()
             return ProcessResult(
                 exitCode: process.terminationStatus,
                 stdout: out.data,
-                stderr: stderrBuffer.snapshot().data
+                stderr: err.data,
+                stderrTruncated: err.exceeded
             )
         }
     }

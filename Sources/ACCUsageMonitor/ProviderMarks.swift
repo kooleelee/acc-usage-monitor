@@ -185,6 +185,8 @@ enum MenuBarStripRenderer {
     }
 
     private static var iconCache: [ProviderID: NSImage] = [:]
+    private static let hourglassGlyph: NSImage? = NSImage(systemSymbolName: "hourglass", accessibilityDescription: "已用完")?
+        .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold).applying(.init(paletteColors: [red])))
 
     /// 单色服务图标。绘制时才取 `labelColor`（不缓存位图），菜单栏深浅切换后自动跟随。
     static func icon(for provider: ProviderID) -> NSImage {
@@ -253,9 +255,7 @@ enum MenuBarStripRenderer {
             return NSAttributedString(string: "\(value)", attributes: [.font: isBold ? boldFont : font, .foregroundColor: color])
         case let .recovering(countdown):
             let result = NSMutableAttributedString()
-            if let glyph = NSImage(systemSymbolName: "hourglass", accessibilityDescription: "已用完")?
-                .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold).applying(.init(paletteColors: [red])))
-            {
+            if let glyph = hourglassGlyph {
                 let attachment = NSTextAttachment()
                 attachment.image = glyph
                 attachment.bounds = CGRect(x: 0, y: -1, width: glyph.size.width, height: glyph.size.height)

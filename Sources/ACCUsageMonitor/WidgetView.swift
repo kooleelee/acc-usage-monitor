@@ -368,26 +368,26 @@ struct WidgetView: View {
     @ViewBuilder
     private func standardProviderBlock(_ id: ProviderID) -> some View {
         let state = store.state(for: id)
-        let isStale = state.snapshot != nil && state.status.error != nil
+        let nonEmptyGroups = state.snapshot?.groups.filter { !$0.windows.isEmpty } ?? []
+        let hasDisplayableData = !nonEmptyGroups.isEmpty
+        let isStale = hasDisplayableData && state.status.error != nil
 
-        if let snapshot = state.snapshot, !snapshot.groups.isEmpty, snapshot.groups.contains(where: { !$0.windows.isEmpty }) {
-            ForEach(Array(snapshot.groups.enumerated()), id: \.element.id) { index, group in
-                if !group.windows.isEmpty {
-                    HStack(spacing: CardMetrics.columnGap) {
-                        if index == 0 {
-                            nameCell(id, state: state)
-                        } else {
-                            subgroupNameCell(group)
-                        }
-                        tilePair(group: group, windows: Array(group.windows.prefix(2)), isStale: isStale, showsLabel: false)
+        if hasDisplayableData {
+            ForEach(Array(nonEmptyGroups.enumerated()), id: \.element.id) { index, group in
+                HStack(spacing: CardMetrics.columnGap) {
+                    if index == 0 {
+                        nameCell(id, state: state, hasDisplayableData: true)
+                    } else {
+                        subgroupNameCell(group)
                     }
-                    // Extra windows (e.g. Claude Sonnet / Opus weekly) sit underneath in pairs with their short label.
-                    let extras = Array(group.windows.dropFirst(2))
-                    ForEach(Array(stride(from: 0, to: extras.count, by: 2)), id: \.self) { start in
-                        HStack(spacing: CardMetrics.columnGap) {
-                            Color.clear.frame(width: CardMetrics.nameColumn, height: 1)
-                            tilePair(group: group, windows: Array(extras[start..<min(start + 2, extras.count)]), isStale: isStale, showsLabel: true)
-                        }
+                    tilePair(group: group, windows: Array(group.windows.prefix(2)), isStale: isStale, showsLabel: false)
+                }
+                // Extra windows (e.g. Claude Sonnet / Opus weekly) sit underneath in pairs with their short label.
+                let extras = Array(group.windows.dropFirst(2))
+                ForEach(Array(stride(from: 0, to: extras.count, by: 2)), id: \.self) { start in
+                    HStack(spacing: CardMetrics.columnGap) {
+                        Color.clear.frame(width: CardMetrics.nameColumn, height: 1)
+                        tilePair(group: group, windows: Array(extras[start..<min(start + 2, extras.count)]), isStale: isStale, showsLabel: true)
                     }
                 }
             }
@@ -399,12 +399,12 @@ struct WidgetView: View {
             }
         } else if let error = state.status.error {
             HStack(spacing: CardMetrics.columnGap) {
-                nameCell(id, state: state)
+                nameCell(id, state: state, hasDisplayableData: false)
                 errorTile(id, error: error, isRetrying: state.isRefreshing, height: CardMetrics.tileHeight)
             }
         } else {
             HStack(spacing: CardMetrics.columnGap) {
-                nameCell(id, state: state)
+                nameCell(id, state: state, hasDisplayableData: false)
                 PlaceholderTile(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
                 PlaceholderTile(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
             }
@@ -425,7 +425,7 @@ struct WidgetView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func nameCell(_ id: ProviderID, state: ProviderRuntimeState) -> some View {
+    private func nameCell(_ id: ProviderID, state: ProviderRuntimeState, hasDisplayableData: Bool) -> some View {
         HStack(spacing: 7) {
             ProviderMark(provider: id, size: 16)
 
@@ -437,7 +437,7 @@ struct WidgetView: View {
                     .minimumScaleFactor(0.85)
                     .layoutPriority(1)
 
-                if state.snapshot != nil, let error = state.status.error {
+                if hasDisplayableData, let error = state.status.error {
                     cachedErrorToggleButton(providerID: id, error: error)
                 }
             }
@@ -580,10 +580,10 @@ struct WidgetView: View {
 
     private func miniRow(_ id: ProviderID, widths: [CGFloat]) -> some View {
         let state = store.state(for: id)
-        let isStale = state.snapshot != nil && state.status.error != nil
         let group = state.snapshot?.groups.first(where: { !$0.windows.isEmpty })
+        let isStale = group != nil && state.status.error != nil
         return HStack(spacing: CardMetrics.miniGap) {
-            miniMark(id, state: state)
+            miniMark(id, state: state, hasDisplayableData: group != nil)
 
             if let group {
                 let windows = Array(group.windows.prefix(2))
@@ -639,9 +639,9 @@ struct WidgetView: View {
     /// 极简卡片的服务图标。B19-MINI：有旧数据但刷新失败时，图标右下角挂一个小 ⚠（不占位置、不改布局），
     /// 点图标即重试（未登录时复制登录命令），悬停说明写原因；其余情况悬停说明给出套餐与这家多久前更新。
     @ViewBuilder
-    private func miniMark(_ id: ProviderID, state: ProviderRuntimeState) -> some View {
+    private func miniMark(_ id: ProviderID, state: ProviderRuntimeState, hasDisplayableData: Bool) -> some View {
         let mark = ProviderMark(provider: id, size: CardMetrics.miniMark)
-        if let snapshot = state.snapshot, let error = state.status.error {
+        if hasDisplayableData, let snapshot = state.snapshot, let error = state.status.error {
             let loginCommand = error.suggestsLoginCommand ? id.loginHint : nil
             let copied = uiState.copiedLoginProviderID == id
             let age = QuotaFormatter.formatRelativeUpdated(snapshot.fetchedAt, now: store.now)
@@ -793,27 +793,32 @@ private struct QuotaTile: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 if showsLabel {
-                    // Extra windows (Claude「Sonnet」「Opus」) carry their short name; it gets room before the
-                    // countdown (which scales down instead), capped so an unknown long model name cannot crowd out the number.
-                    Text(Self.cappedLabel(window.shortLabel))
-                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.trailing, 3)
+                    // Extra windows (Claude「Sonnet」「Opus」) carry their short name; `CappedWidthLayout` caps max
+                    // width at 34pt without greedily expanding, and `.layoutPriority(2)` sits outside `.padding` so
+                    // `Sonnet`/`Opus`/`Haiku` never truncate while wide unknown names stay inside 100pt (SU-03, RR-UI-01).
+                    CappedWidthLayout(maxWidth: 34) {
+                        Text(Self.cappedLabel(window.shortLabel))
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.trailing, 3)
+                    .layoutPriority(2)
                 }
 
                 if isExhausted {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
                         Image(systemName: "hourglass")
                             .font(.system(size: showsLabel ? 10.5 : 12, weight: .bold))
+                            .fixedSize()
                         Text(countdown ?? "0%")
                             .font(.system(size: showsLabel ? 13 : 15, weight: .bold, design: .rounded))
                             .monospacedDigit()
+                            .minimumScaleFactor(showsLabel ? 0.75 : 1.0)
                     }
                     .foregroundStyle(colors.number)
                     .lineLimit(1)
-                    .fixedSize()
                     .layoutPriority(2)
                     Spacer(minLength: 0)
                 } else {
@@ -872,6 +877,41 @@ private struct QuotaTile: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(groupTitle) \(window.label)")
         .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now))
+    }
+}
+
+/// Caps a subview's maximum proposed width while returning its intrinsic fitted size (never greedily expanding
+/// under high `layoutPriority`), forwarding baseline alignments for `HStack(alignment: .firstTextBaseline)` (RR-UI-01).
+private struct CappedWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    private func childProposal(from proposal: ProposedViewSize) -> ProposedViewSize {
+        let cappedWidth = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        return ProposedViewSize(width: cappedWidth, height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        return child.sizeThatFits(childProposal(from: proposal))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, anchor: .topLeading, proposal: childProposal(from: proposal))
+    }
+
+    func explicitAlignment(of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? {
+        guard let child = subviews.first,
+              let offset = child.dimensions(in: childProposal(from: proposal))[explicit: guide]
+        else { return nil }
+        return bounds.minX + offset
+    }
+
+    func explicitAlignment(of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGFloat? {
+        guard let child = subviews.first,
+              let offset = child.dimensions(in: childProposal(from: proposal))[explicit: guide]
+        else { return nil }
+        return bounds.minY + offset
     }
 }
 

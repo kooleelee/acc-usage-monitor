@@ -123,16 +123,25 @@ struct TextAndFormattingPropertyTests {
         }
     }
 
-    @Test("BL-001 / INV-5H: without a known duration only a label meaning exactly 5 hours is the 5-hour window (15h, 2.5h, 25小时 are not)")
+    @Test("BL-001 / BL-025 / INV-5H: without a known duration only a label meaning exactly 5 hours is the 5-hour window (15h, 2.5h, 25小时, 5h30m, 5小时30分, v5h, 5hz are not)")
     func fiveHourLabelMatching() {
         forAll(
-            PropertyConfig.scaled(800),
+            PropertyConfig.scaled(1_200),
             generate: { (rng: inout PRNG) -> (String, Bool) in
-                let hours = rng.pick(["5", "15", "25", "2.5", "0.5", "50", "1.5", "45", "35"])
-                let unit = rng.pick(["h", "H", "小时", "hr"])
-                let prefix = rng.pick(["", "Gemini ", "额度 ", "每"])
-                let suffix = rng.pick(["", "额度", " window", " 额度"])
-                return (prefix + hours + unit + suffix, hours == "5")
+                let isFive = rng.bool(0.35)
+                if isFive {
+                    let prefix = rng.pick(["", "Gemini ", "额度 ", "每", "claude-"])
+                    let token = rng.pick(["5h", "5H", "5小时", "5hr", "5hrs", "5hour", "5hours"])
+                    let suffix = rng.pick(["", "额度", " window", " 额度", ")"])
+                    return (prefix + token + suffix, true)
+                }
+                let bad = rng.pick([
+                    "15h", "25h", "2.5h", "0.5h", "1,5h", "50h", "45小时额度", "25小时",
+                    "5h30m", "5h00", "5小时30分", "5小时半", "v5h", "gpt5h", "5hz", "5hex", "5hello",
+                ])
+                let prefix = rng.pick(["", "Gemini ", "额度 "])
+                let suffix = rng.pick(["", "额度", " window"])
+                return (prefix + bad + suffix, false)
             }
         ) { (pair: (String, Bool)) -> Bool in
             let w = QuotaWindow(id: "w", label: pair.0, shortLabel: "x", remainingFraction: 0.5, resetState: .unknown)
@@ -152,24 +161,30 @@ struct TextAndFormattingPropertyTests {
         }
     }
 
-    @Test("BL-024: the compact countdown matches the main tile for fractional seconds too, and is never more than a minute off")
+    @Test("BL-024 / BL-025: the compact countdown matches the main tile for all fractional seconds (including 0 < d < 1), and is never more than a minute off")
     func compactCountdownRealSeconds() {
         forAll(
             PropertyConfig.scaled(2_000),
             generate: { (rng: inout PRNG) -> Double in
-                // Land just past whole minutes / hours / days, where the two formatters could round differently.
+                // Explicitly stress 0 < d < 1 (sub-second before reset) plus boundaries just past minutes / hours / days.
+                let roll = rng.int(0...9)
+                if roll < 2 {
+                    return rng.double(0.0001...0.9999)
+                }
                 let base = Double(rng.pick([60, 120, 3_600, 7_200, 86_400, 172_800]) * rng.int(1...3))
-                return rng.bool(0.7) ? base + rng.double(0.001...0.999) : rng.double(0.5...(8 * 86_400))
+                return roll < 7 ? base + rng.double(0.001...0.999) : rng.double(1.0...(8 * 86_400))
             }
         ) { (d: Double) -> Bool in
             let state = QuotaResetState.scheduled(fixedNow.addingTimeInterval(d))
             guard let text = QuotaFormatter.formatCompactCountdown(for: state, now: fixedNow) else { return false }
             let main = QuotaFormatter.formatShortCountdown(for: state, now: fixedNow)
+            let long = QuotaFormatter.formatCountdown(for: state, now: fixedNow)
             guard text == main.replacingOccurrences(of: " ", with: "") else { return false }
             // Below a day the error is under a minute (the reported `3h` for 2h28m was 32 minutes off).
             guard d < 86_400 else { return true }
+            if d < 60 { return text == "1m" && main == "1m" && long == "1分钟后重置" }
             guard let shown = countdownSeconds(main) else { return false }
-            return d < 60 ? text == "1m" : Double(shown) <= d && d < Double(shown + 60)
+            return Double(shown) <= d && d < Double(shown + 60)
         }
     }
 
@@ -347,13 +362,23 @@ struct TextAndFormattingPropertyTests {
         .init(name: "prefixed env var", minLength: 6) { "ANTHROPIC_API_KEY=\($0)" },
         .init(name: "x-auth-token header", minLength: 6) { "x-auth-token: \($0)" },
         .init(name: "Authorization Bearer", minLength: 8) { "Authorization: Bearer \($0)" },
+        .init(name: "Authorization double-quoted scheme", minLength: 6) { #"Authorization: "ApiKey \#($0)""# },
+        .init(name: "Authorization equals double-quoted", minLength: 6) { #"Authorization="Token \#($0)""# },
+        .init(name: "Authorization single-quoted", minLength: 6) { "Authorization='\($0)'" },
         .init(name: "Go bracketed header", minLength: 6) { "map[Authorization:[Bearer \($0)]]" },
         .init(name: "JSON Authorization", minLength: 6) { #""Authorization": "Bearer \#($0)""# },
         .init(name: "bare bearer", minLength: 8) { "bearer \($0)" },
         .init(name: "Cookie", minLength: 6) { "Cookie: session=\($0)" },
+        .init(name: "Cookie single-quoted", minLength: 6) { "Cookie='session=\($0); sid=abc98765'" },
         .init(name: "JSON set-cookie", minLength: 6) { #""set-cookie": "sid=\#($0)""# },
+        .init(name: "bare named double-quoted with spaces", minLength: 6) { #"password="my \#($0) pass""# },
+        .init(name: "double-quoted key equals value", minLength: 6) { #""access_token"="\#($0)" next=ok"# },
+        .init(name: "nested escaped key equals value", minLength: 6) { #"\"password\"=\"\#($0)\" next=ok"# },
+        .init(name: "single-quoted key equals value", minLength: 6) { "'access_token'='\($0)' next=ok" },
         .init(name: "x-api-key header", minLength: 6) { "x-api-key: \($0)" },
         .init(name: "query parameter", minLength: 6) { "https://example.com/v1?key=\($0)&x=1" },
+        .init(name: "JSON-escaped query parameter (\\u0026key=)", minLength: 6) { #"{"url":"https://example.com/v1?alt=json\u0026key=\#($0)\u0026x=1"}"# },
+        .init(name: "JSON-escaped slash in query parameter", minLength: 8) { #"https://example.com/v1?key=pre\/\#($0)&x=1"# },
         .init(name: "proxy URL credentials", minLength: 6) { "https://user:\($0)@proxy.example:8080" },
         .init(name: "OpenAI key", minLength: 12) { "sk-\($0)" },
         .init(name: "Google OAuth token", minLength: 12) { "ya29.\($0)" },
@@ -445,7 +470,8 @@ struct TextAndFormattingPropertyTests {
     @Test("SEC-B19-01 / INV-REDACT-PLAIN: text without secrets passes through unchanged (plain words, short `token: expired`, numeric counters)")
     func plainTextIsUntouched() {
         let words = [
-            "error", "失败", "timeout", "status: 503", "token: expired", "secret: short", "input_token: 123456789012",
+            "error", "失败", "timeout", "status: 503", "token: expired", #"token="expired""#, "secret: short",
+            "input_token: 123456789012", #"Authorization: "" next="ok""#, "Cookie: '' next='ok'", #"password="" next="ok""#,
             "额度", "Codex", "line 401", "port=8080", "Gemini 5h", "刷新", "，", "。",
         ]
         forAll(
@@ -475,7 +501,7 @@ struct TextAndFormattingPropertyTests {
         }
     }
 
-    @Test("RR-SEC-01: login keywords hidden inside a secret value still classify as login, and the value never reaches the diagnostics")
+    @Test("RR-SEC-01: login keywords hidden ONLY inside a secret value still classify as login, and the value never reaches the diagnostics")
     func classifyBeforeRedacting() {
         forAll(
             PropertyConfig.scaled(600),
@@ -485,9 +511,132 @@ struct TextAndFormattingPropertyTests {
                 return (keyword, key, Gen.secret(&rng, length: 12...30))
             }
         ) { (c: (String, String, String)) -> Bool in
-            let raw = #"{"error":"\#(c.0)","\#(c.1)":"\#(c.0)_\#(c.2)"}"#
+            // TS-01: keep the login keyword strictly inside the secret value so redacting-before-classifying fails.
+            let raw = #"{"error":"failed","\#(c.1)":"\#(c.0)_\#(c.2)"}"#
             let error = ProviderError.classifyFailure(provider: .claudeCode, rawDetail: raw)
             return error.kind == .authRequired && !leaksFragment(of: c.2, in: error.diagnosticDetail ?? "")
+        }
+    }
+
+    @Test("B20-STDERRCUT / INV-STDERR-CUT: a secret split at the 16 KB stderr cap never leaks a fragment, even across UTF-8 multibyte cuts or unbroken runs")
+    func stderrTruncationNeverLeaksSecretFragment() {
+        forAll(
+            PropertyConfig.scaled(300),
+            generate: { (rng: inout PRNG) -> (Int, String, Int, Int) in
+                let format = rng.int(0...(Self.secretFormats.count - 1))
+                let secret = Gen.secret(&rng, length: max(12, Self.secretFormats[format].minLength)...36)
+                let keep = rng.int(1...(secret.count - 1))
+                // mode: 0 = ASCII space pad, 1 = unbroken ASCII pad, 2 = multibyte UTF-8 prefix + readable error line
+                return (format, secret, keep, rng.pick([0, 1, 2, 2]))
+            }
+        ) { (c: (Int, String, Int, Int)) -> Bool in
+            let (formatIndex, secret, keep, mode) = c
+            let cap = ProcessRunner.defaultMaxStderrBytes
+            let buf = BoundedDataBuffer(maxBytes: cap)
+            let sample = Self.secretFormats[formatIndex].make(secret)
+            guard let range = sample.range(of: secret) else { return false }
+            let prefixLen = sample.distance(from: sample.startIndex, to: range.lowerBound) + keep
+            let sampleBytes = Data(sample.utf8)
+            let padCount = max(0, cap - prefixLen)
+            if mode == 2 {
+                // Multibyte UTF-8 ("报错 额🔥 ") before the secret AND crossing a byte cut at the end of a non-secret run.
+                let lead = Data("报错 额度异常 ".utf8)
+                let filler = Data("额".utf8) // 3-byte UTF-8
+                buf.append(lead)
+                var remaining = max(0, padCount - lead.count)
+                while remaining >= filler.count + 1 {
+                    buf.append(filler)
+                    buf.append(Data([0x20]))
+                    remaining -= (filler.count + 1)
+                }
+                if remaining > 0 { buf.append(Data(repeating: 0x20, count: remaining)) }
+                buf.append(sampleBytes)
+                let safe = buf.safeUTF8Text()
+                let out = Sanitizer.redactSensitiveInfo(safe)
+                return out.contains("报错 额度异常") && !leaksFragment(of: secret, in: out)
+            }
+            let padByte: UInt8 = (mode == 1) ? 0x78 : 0x20 // 'x' vs ' '
+            buf.append(Data(repeating: padByte, count: padCount))
+            buf.append(sampleBytes)
+            let safe = buf.safeUTF8Text()
+            if mode == 1 && !sample.contains(" ") {
+                return safe == Sanitizer.omittedUnbrokenOutput
+            }
+            let out = Sanitizer.redactSensitiveInfo(safe)
+            return !leaksFragment(of: secret, in: out)
+        }
+        // Explicitly split a 3-byte UTF-8 character (`额`) and a 4-byte emoji (`🔥`) right across the 16 KB byte cap.
+        for splitChar in ["额", "🔥"] {
+            let cap = ProcessRunner.defaultMaxStderrBytes
+            let buf = BoundedDataBuffer(maxBytes: cap)
+            let lead = Data("报错 额度异常 ".utf8)
+            buf.append(lead)
+            buf.append(Data(repeating: 0x20, count: cap - lead.count - 1))
+            buf.append(Data(splitChar.utf8)) // only byte 0 fits before cap; remaining bytes are dropped
+            let safe = buf.safeUTF8Text()
+            #expect(safe == "报错 额度异常")
+            #expect(!safe.contains("\u{FFFD}"))
+        }
+    }
+
+    @Test("R4-18 / INV-BUNDLE-ID: validatedBundleIdentifier always returns a safe reverse-DNS identifier (ASCII alnum/dot/dash, <=128, no .. or edge dots) and preserves valid ones")
+    func validatedBundleIdentifierProperty() {
+        let validPieces = ["com", "koolee", "acc-monitor", "v2", "App9"]
+        let badPieces = ["..", "/", "\\", " ", "\n", "\u{0}", "中文", "@", ":"]
+        forAll(
+            PropertyConfig.scaled(1_000),
+            generate: { (rng: inout PRNG) -> String? in
+                switch rng.int(0...3) {
+                case 0: return nil
+                case 1: return (0..<rng.int(1...5)).map { _ in rng.pick(validPieces) }.joined(separator: ".")
+                case 2: return rng.string(from: validPieces + badPieces + ["."], count: 0...12)
+                default: return String(repeating: "a", count: rng.int(120...160))
+                }
+            }
+        ) { (raw: String?) -> Bool in
+            let out = Sanitizer.validatedBundleIdentifier(raw)
+            guard !out.isEmpty, out.count <= 128, !out.contains(".."), !out.hasPrefix("."), !out.hasSuffix(".") else {
+                return false
+            }
+            let asciiSafe = out.unicodeScalars.allSatisfy { s in
+                (0x30...0x39).contains(s.value) || (0x41...0x5A).contains(s.value)
+                    || (0x61...0x7A).contains(s.value) || s.value == 0x2E || s.value == 0x2D
+            }
+            guard asciiSafe else { return false }
+            if let raw, !raw.isEmpty, raw.count <= 128, !raw.contains(".."), !raw.hasPrefix("."), !raw.hasSuffix("."),
+               raw.unicodeScalars.allSatisfy({
+                   (0x30...0x39).contains($0.value) || (0x41...0x5A).contains($0.value)
+                       || (0x61...0x7A).contains($0.value) || $0.value == 0x2E || $0.value == 0x2D
+               })
+            {
+                return out == raw
+            }
+            return true
+        }
+    }
+
+    @Test("INV-PLAN-BADGE: formatPlanBadge canonicalizes known plans regardless of case/spaces and always returns sanitized <= 24-char text")
+    func formatPlanBadgeProperty() {
+        let known: [(String, String)] = [
+            ("plus", "Plus"), ("pro", "Pro"), ("pro_lite", "Pro Lite"), ("pro_max", "Pro Max"),
+            ("max_5x", "Max"), ("max_20x", "Max"), ("ultra", "Ultra"), ("team", "Team"),
+            ("business", "Business"), ("enterprise", "Enterprise"), ("free", "Free"), ("go", "Go"), ("edu_pro", "Edu"),
+        ]
+        forAll(
+            PropertyConfig.scaled(800),
+            generate: { (rng: inout PRNG) -> (String?, String?) in
+                if rng.bool(0.5) {
+                    let pair = rng.pick(known)
+                    let cased = String(pair.0.map { rng.bool() ? Character($0.uppercased()) : $0 })
+                    return ("  \(cased)\n", pair.1)
+                }
+                return (rng.bool(0.1) ? nil : Gen.adversarialText(&rng, maxPieces: 20), nil)
+            }
+        ) { (c: (String?, String?)) -> Bool in
+            let out = QuotaFormatter.formatPlanBadge(c.0)
+            if let expected = c.1 { return out == expected }
+            guard let out else { return true }
+            return !out.isEmpty && out.count <= 24 && Sanitizer.sanitizeText(out, maxLength: 24) == out
         }
     }
 }

@@ -2362,16 +2362,17 @@ struct ClaudeCLIUsageTests {
                 .split(separator: "\n").map(String.init).filter { $0.hasPrefix(prefix) }
         }
 
-        let provider = ClaudeCodeProvider(timeoutSeconds: 5, authTimeoutSeconds: 5, testExecutablePath: script.path)
-        setenv("ANTHROPIC_API_KEY", "sentinel-bl015", 1)
-        setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1", 1)
-        setenv("DISABLE_TELEMETRY", "1", 1)
-        defer {
-            unsetenv("ANTHROPIC_API_KEY")
-            unsetenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
-            unsetenv("DISABLE_TELEMETRY")
-        }
-        #expect(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] == "sentinel-bl015")
+        // TS-03: inject sentinel env vars per-provider instead of mutating process-global environ via setenv/unsetenv.
+        var injectedEnv = ProcessInfo.processInfo.environment
+        injectedEnv["ANTHROPIC_API_KEY"] = "sentinel-bl015"
+        injectedEnv["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        injectedEnv["DISABLE_TELEMETRY"] = "1"
+        let provider = ClaudeCodeProvider(
+            timeoutSeconds: 5,
+            authTimeoutSeconds: 5,
+            testExecutablePath: script.path,
+            testSourceEnv: injectedEnv
+        )
 
         // 1. Two concurrent callers share one run; flags, env and working directory are isolated.
         async let first = provider.fetch()
@@ -3409,5 +3410,51 @@ struct LegacyPreferenceMigrationTests {
         otherProgram["ProgramArguments"] = ["/usr/local/bin/somethingUsageMonitor"]
         #expect(!AppIdentity.isLegacyLaunchAgent(otherProgram))
         #expect(!AppIdentity.isLegacyLaunchAgent([:]))
+    }
+
+    @Test("PC-01: quoted Authorization/Cookie/named-key log formats are redacted without swallowing empty values or plain diagnostics")
+    func quotedLogRedactionCluster() {
+        let leaks: [(String, String)] = [
+            (#"Authorization: "ApiKey mysecret123456""#, "mysecret123456"),
+            (#"Authorization="Token mysecret123456""#, "mysecret123456"),
+            ("Authorization='mysecret123456'", "mysecret123456"),
+            (#"Proxy-Authorization: "CustomScheme mysecret123456""#, "mysecret123456"),
+            ("Cookie='session=mysecret123456; sid=abc98765'", "mysecret123456"),
+            ("Set-Cookie='__Host-sid=mysecret123456'", "mysecret123456"),
+            (#"password="my secret passphrase""#, "passphrase"),
+            (#""access_token"="mysecret123" next=ok"#, "mysecret123"),
+            (#"access_token="a,b;c&d123456" next=ok"#, "d123456"),
+            (#"\"password\"=\"mysecret123\" next=ok"#, "mysecret123"),
+            ("'access_token'='mysecret123' next=ok", "mysecret123"),
+        ]
+        for (raw, secret) in leaks {
+            let out = Sanitizer.redactSensitiveInfo(raw, maxLength: 280)
+            #expect(!out.contains(secret), "Leaked in \(raw) -> \(out)")
+            #expect(out.contains("[REDACTED]"))
+        }
+        // Empty values must not swallow trailing fields, and plain diagnostics stay untouched.
+        #expect(Sanitizer.redactSensitiveInfo(#"Authorization: "" next="ok""#) == #"Authorization: "" next="ok""#)
+        #expect(Sanitizer.redactSensitiveInfo("Cookie: '' next='ok'") == "Cookie: '' next='ok'")
+        #expect(Sanitizer.redactSensitiveInfo(#"password="" next="ok""#) == #"password="" next="ok""#)
+        #expect(Sanitizer.redactSensitiveInfo(#"token="expired" max_tokens=4096"#) == #"token="expired" max_tokens=4096"#)
+    }
+
+    @Test("PC-03: pre-cancelled ClaudeCodeProvider.fetch() throws ProviderError(.cancelled) consistently")
+    func claudePreCancelledThrowsProviderError() async {
+        let provider = ClaudeCodeProvider(timeoutSeconds: 5, customExecutablePath: "/nonexistent/claude")
+        let task = Task { () -> ProviderError? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try await provider.fetch()
+                return nil
+            } catch let err as ProviderError {
+                return err
+            } catch {
+                return nil
+            }
+        }
+        let err = await task.value
+        #expect(err?.kind == .cancelled)
+        #expect(err?.provider == .claudeCode)
     }
 }
