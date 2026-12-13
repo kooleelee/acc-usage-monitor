@@ -122,6 +122,28 @@ struct CodexProviderTests {
         }
     }
 
+    @Test("BL-026 regression: Codex rate-limit auth errors (logged out / API key only) are login problems, proxy 407 is not")
+    func codexRateLimitAuthErrorsSuggestLogin() {
+        for message in [
+            "codex account authentication required to read rate limits",
+            "chatgpt authentication required to read rate limits",
+        ] {
+            let line = #"{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"\#(message)"}}"#
+            do {
+                _ = try CodexProvider.parseJSONRPCLine(Data(line.utf8))
+                Issue.record("Expected a ProviderError for: \(message)")
+            } catch let error as ProviderError {
+                #expect(error.kind == .authRequired, "\(message) -> \(error.kind)")
+                #expect(error.suggestsLoginCommand)
+                #expect(error.userMessage.contains("codex login"))
+            } catch {
+                Issue.record("Unexpected error type: \(error)")
+            }
+        }
+        let proxy = ProviderError.classifyFailure(provider: .codex, rawDetail: "proxy authentication required (HTTP 407)")
+        #expect(proxy.kind != .authRequired)
+    }
+
     @Test("R2-01 regression: CodexProvider actively terminates & reaps server that ignores stdin EOF")
     func codexReapsLingeringServerPromptly() async throws {
         let dir = FileManager.default.temporaryDirectory
@@ -1667,6 +1689,28 @@ struct MultiProviderMenuBarTests {
         #expect(emptyApiKey.contains(#""status":"ok""#))
     }
 
+    @Test("BL-026 regression: Rust Debug `Some(\"…\")` around a named token is masked; neighbours and `None` stay")
+    func sanitizerMasksRustOptionDebug() {
+        let samples: [(String, String, String?)] = [
+            (#"refresh_token: Some("abcdefSECRETSECRET")"#, "SECRETSECRET", nil),
+            (
+                #"TokenData { access_token: Some("opaqueACCESS123"), refresh_token: Some("rt_OPAQUE_REFRESH"), account_id: Some("acct-keep") }"#,
+                "OPAQUE",
+                "acct-keep"
+            ),
+            (#"TokenData { access_token: Some("opaqueACCESS123"), x: 1 }"#, "opaqueACCESS123", "x: 1"),
+            (#"id_token: Some( "esc\"aped_SECRET_tail" ), next: ok"#, "aped_SECRET_tail", "next: ok"),
+        ]
+        for (input, forbidden, mustPreserve) in samples {
+            let out = Sanitizer.redactSensitiveInfo(input, maxLength: 280)
+            #expect(!out.contains(forbidden), "Leaked \(forbidden) in: \(out)")
+            if let mustPreserve {
+                #expect(out.contains(mustPreserve), "Over-redacted \(mustPreserve) in: \(out)")
+            }
+        }
+        #expect(Sanitizer.redactSensitiveInfo("refresh_token: None, status: ok", maxLength: 280) == "refresh_token: None, status: ok")
+    }
+
     @Test("V-11 regression: CLIEnvironment rejects raw .. traversal components before lexical standardization")
     func cliEnvironmentRejectsDotDotTraversal() {
         #expect(CLIEnvironment.validateExecutablePath("/tmp/nonexistent/../../usr/bin/env") == nil)
@@ -2465,9 +2509,18 @@ private final class CountingResetProvider: UsageProvider, @unchecked Sendable {
         self.clock = clock
         self.resetAfter = resetAfter
     }
+    private var hangFrom = Int.max
     var fetchCount: Int { lock.withLock { calls } }
+    /// From the `call`-th fetch on (1-based), fetches hang until cancelled (BL-026).
+    func hangFromCall(_ call: Int) { lock.withLock { hangFrom = call } }
     func fetch() async throws -> ProviderSnapshot {
-        lock.withLock { calls += 1 }
+        let hangs = lock.withLock { () -> Bool in
+            calls += 1
+            return calls >= hangFrom
+        }
+        if hangs {
+            try await Task.sleep(for: .seconds(30))
+        }
         let at = clock.date
         return ProviderSnapshot(
             providerID: id,
@@ -2638,6 +2691,117 @@ struct DeferredBatchOneTests {
         store.fireResetRefresh()
         for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
         #expect(agy.fetchCount == 2)
+    }
+
+    @Test("BL-026: a reset's extra refresh cancelled by sleep / lock runs again on resume, still only once")
+    @MainActor
+    func resetRefreshSurvivesCancellation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-bl026r-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let testDefaults = TestDefaults()
+        defer { testDefaults.remove() }
+        let prefs = AppPreferences(defaults: testDefaults.defaults)
+        prefs.enabledProviders = [.codex]
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let codex = CountingResetProvider(id: .codex, clock: clock, resetAfter: 100)
+        let store = UsageStore(
+            providers: [codex],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir),
+            clock: { clock.date },
+            autoStartTimers: false
+        )
+        defer { store.shutdown() }
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+
+        // The reset passes; its extra refresh starts but hangs, then the Mac sleeps / locks.
+        clock.date = clock.date.addingTimeInterval(130)
+        codex.hangFromCall(2)
+        store.fireResetRefresh()
+        for _ in 0..<50 where codex.fetchCount < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(codex.fetchCount == 2)
+        #expect(store.state(for: .codex).isRefreshing)
+        store.cancelInFlightRefreshes()
+        store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
+        #expect(!store.state(for: .codex).isRefreshing)
+
+        // Resumed: the reset is still due and gets its refresh, which lands this time.
+        codex.hangFromCall(Int.max)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+        #expect(store.providersDueForResetRefresh(at: clock.date) == [.codex])
+        store.fireResetRefresh()
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(codex.fetchCount == 3)
+        #expect(store.providersDueForResetRefresh(at: clock.date).isEmpty)
+        store.fireResetRefresh()
+        for _ in 0..<20 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(codex.fetchCount == 3)
+    }
+
+    @Test("BL-026: after wake / unlock the first automatic refresh follows the data's age; a round that just started pushes it a full interval out")
+    @MainActor
+    func autoRefreshTimerFollowsDataAge() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-bl026t-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let testDefaults = TestDefaults()
+        defer { testDefaults.remove() }
+        let prefs = AppPreferences(defaults: testDefaults.defaults)
+        prefs.enabledProviders = [.codex]
+        prefs.refreshIntervalMinutes = 30
+        let interval: TimeInterval = 30 * 60
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let store = UsageStore(
+            providers: [CountingResetProvider(id: .codex, clock: clock, resetAfter: 4 * 3600)],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir),
+            clock: { clock.date },
+            autoStartTimers: false
+        )
+        defer { store.shutdown() }
+        // No data yet: a full interval (the stale-data refresh covers "now").
+        #expect(store.firstAutoRefreshDelay(interval: interval, at: clock.date) == interval)
+
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        let fetched = clock.date
+
+        // Data 29 minutes old: refresh when it turns 30 (floored to the minimum delay), not 30 minutes from now.
+        #expect(store.firstAutoRefreshDelay(interval: interval, at: fetched.addingTimeInterval(29 * 60)) == UsageStore.minimumFirstAutoRefreshDelay)
+        #expect(store.firstAutoRefreshDelay(interval: interval, at: fetched.addingTimeInterval(10 * 60)) == 20 * 60)
+        // Already stale: a full interval, since the wake path refreshes stale data right away.
+        #expect(store.firstAutoRefreshDelay(interval: interval, at: fetched.addingTimeInterval(31 * 60)) == interval)
+
+        // The real timer uses it on resume.
+        clock.date = fetched.addingTimeInterval(10 * 60)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+        let fire = try #require(store.scheduledAutoRefreshDate)
+        #expect(abs(fire.timeIntervalSinceNow - 20 * 60) < 5)
+
+        // RR-01: a full round started right after (launch order: timers, then refreshAll) pushes the next automatic
+        // round a full interval out, instead of firing again once the replaced data would have turned stale.
+        store.refreshAll(force: true)
+        #expect(store.isAnyRefreshing)
+        #expect(store.firstAutoRefreshDelay(interval: interval, at: clock.date) == interval)
+        let afterRound = try #require(store.scheduledAutoRefreshDate)
+        #expect(abs(afterRound.timeIntervalSinceNow - interval) < 5)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+
+        // Wake with almost-stale data that also had an error-free stale check: no second round within a minute.
+        clock.date = clock.date.addingTimeInterval(interval - 1)
+        store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+        clock.date = clock.date.addingTimeInterval(2.5)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: true)
+        #expect(store.isAnyRefreshing)
+        let afterWake = try #require(store.scheduledAutoRefreshDate)
+        #expect(abs(afterWake.timeIntervalSinceNow - interval) < 5)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
     }
 
     @Test("BL-016: menu header and widget footer share one relative-time status line")

@@ -446,6 +446,10 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             || lower.contains("run /login")
             || lower.contains("token revoked")
             || lower.contains("reached its time limit")
+            // Codex `account/rateLimits/read` when logged out / signed in with an API key only (BL-026). Kept exact:
+            // a bare "authentication required" also appears in `proxy authentication required (HTTP 407)`.
+            || lower.contains("account authentication required")
+            || lower.contains("chatgpt authentication required")
         {
             return ProviderError(
                 provider: provider,
@@ -738,6 +742,8 @@ public enum Sanitizer {
             (#"(?i)('"# + allKeys + #"'\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .secretKey(.singleQuote)),
             // Query parameters (expanded token/secret names, R4-08; also matches Go JSON-escaped `\u0026`, BL-025).
             (#"(?i)((?:[?&]|\\u0026)(?:key|"# + allKeys + #")=)(?:\\(?!u0026|\")|[^&\s\"'\\])+"#, "$1[REDACTED]", .secretKey(.equals, anyOf: [.question, .amp, .backslash])),
+            // Rust Debug of an `Option<String>`: `refresh_token: Some("…")` (named keys only, BL-026).
+            (#"(?i)("# + bareNamed + #"\s*[:=]\s*Some\(\s*\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .secretKey(.doubleQuote)),
             // Double-quoted bare named key="value" pairs (slog/logfmt/Rust Debug with spaces or punctuation, PC-01).
             // Scoped to `bareNamed` only so generic `token="expired"` diagnostics stay untouched.
             (#"(?i)("# + bareNamed + #"\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .secretKey(.doubleQuote)),

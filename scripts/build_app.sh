@@ -42,7 +42,7 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
         --scratch-path "$SCRATCH_DIR" \
         --enable-swift-testing \
         --disable-xctest \
-        "${EXTRA_TEST_FLAGS[@]}"
+        ${EXTRA_TEST_FLAGS[@]+"${EXTRA_TEST_FLAGS[@]}"}
 fi
 
 echo "==> 通过 SwiftPM 编译 Release 二进制..."

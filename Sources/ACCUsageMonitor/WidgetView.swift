@@ -264,7 +264,8 @@ struct WidgetView: View {
                 Spacer(minLength: 0)
                 if showControls {
                     HStack(spacing: 1) {
-                        if showDetails {
+                        // No service selected: nothing was ever meant to update, so no "尚未更新" (BL-026, B20-WORDING).
+                        if showDetails && !store.enabledProviderOrder.isEmpty {
                             Text(store.isAnyRefreshing ? "刷新中…" : QuotaFormatter.formatRelativeUpdated(store.oldestUpdatedAt, now: store.now))
                                 .font(.system(size: 10.5, weight: .medium, design: .rounded))
                                 .foregroundStyle(.secondary)

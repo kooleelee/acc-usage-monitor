@@ -239,6 +239,7 @@ public final class UsageStore {
                 task.cancel()
                 providerTasks[id] = nil
                 providerGenerations[id] = (providerGenerations[id] ?? 0) &+ 1
+                handledResetDates[id] = nil
             }
             var st = state(for: id)
             st.isRefreshing = false
@@ -268,6 +269,11 @@ public final class UsageStore {
         refreshInstalledProviders()
         for id in enabledProviderOrder {
             refreshProvider(id, force: force, isManual: isManual)
+        }
+        // A full round just started (launch, manual, wake-time stale check or the timer itself): the next automatic
+        // round is a full interval away, not aligned to the age of the data it is replacing (BL-026 RR-01).
+        if refreshTimerActive {
+            restartAutoRefreshTimer()
         }
     }
 
@@ -384,6 +390,8 @@ public final class UsageStore {
                 task.cancel()
                 providerTasks[id] = nil
                 providerGenerations[id] = (providerGenerations[id] ?? 0) &+ 1
+                // The cancelled request may have been a reset's extra refresh: let it run again on resume (BL-026).
+                handledResetDates[id] = nil
                 var st = state(for: id)
                 st.isRefreshing = false
                 if st.status == .loading {
@@ -537,10 +545,30 @@ public final class UsageStore {
         clockTimer = timer
     }
 
+    /// Shortest wait before the first automatic refresh of a restarted timer (BL-026).
+    static let minimumFirstAutoRefreshDelay: TimeInterval = 60
+
+    /// Delay before the first tick of a (re)started automatic refresh timer. Data that is not stale yet is refreshed
+    /// when it turns one interval old (not a full interval after a wake / unlock, which let it age to almost two);
+    /// stale or missing data waits a full interval, because `updateTimerLifecycle(refreshIfStale:)` covers it now,
+    /// and so does a refresh already in flight (its result is about to make the data new).
+    func firstAutoRefreshDelay(interval: TimeInterval, at instant: Date) -> TimeInterval {
+        guard !isAnyRefreshing, let oldest = oldestUpdatedAt else { return interval }
+        let untilDue = oldest.addingTimeInterval(interval).timeIntervalSince(instant)
+        guard untilDue > 0, untilDue < interval else { return interval }
+        return max(untilDue, Self.minimumFirstAutoRefreshDelay)
+    }
+
+    /// When the automatic refresh timer next fires, if it runs (exposed for tests).
+    var scheduledAutoRefreshDate: Date? {
+        refreshTimer?.fireDate
+    }
+
     private func restartAutoRefreshTimer() {
         refreshTimer?.invalidate()
         let interval = TimeInterval(preferences.refreshIntervalMinutes * 60)
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        let firstDelay = firstAutoRefreshDelay(interval: interval, at: clock())
+        let timer = Timer(fire: Date().addingTimeInterval(firstDelay), interval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.isShutDown, self.refreshTimerActive else { return }
                 self.refreshAll(force: false)

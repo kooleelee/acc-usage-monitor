@@ -287,6 +287,7 @@ struct TextAndFormattingPropertyTests {
         "unauthenticated", "not authenticated", "Unauthorized", "not logged in", "login required", "invalid_grant",
         "sign in", "run /login", "token revoked", "reached its time limit", "HTTP/1.1 401", "status code: 401",
         "401 Unauthorized", "auth session expired", "login expired",
+        "codex account authentication required to read rate limits", "chatgpt authentication required to read rate limits",
     ]
     private static let timeoutKeywords = ["timed out", "i/o timeout", "context deadline exceeded", "deadline exceeded", "request timeout"]
     private static let networkKeywords = [
