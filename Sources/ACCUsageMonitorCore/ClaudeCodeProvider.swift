@@ -42,8 +42,11 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     static let maxUsageLineLength = 512
     /// Claude Code's sign-in has a hard end date; the CLI warns from 3 days before `credential_expires_at`.
     static let loginExpiryWarningWindow: TimeInterval = 3 * 24 * 3600
+    /// The `resets <when>` segment anywhere after `% used`: 2.1.345+ inserts a progress segment first
+    /// (`· 6m of 5h · resets …`, `· day 5 of 7 · resets …`, BL-027). The value stops at the next `·`/`•`/`|` segment;
+    /// hyphens are allowed inside it (time zones such as `America/Port-au-Prince`).
     private static let resetsSuffixRegex = try? NSRegularExpression(
-        pattern: #"^\s*[·•\-–|]?\s*resets\s+(.+?)\s*$"#,
+        pattern: #"(?:^|[·•\-–|])\s*resets\s+([^·•|]+?)\s*(?:[·•|].*)?$"#,
         options: [.caseInsensitive]
     )
     private static let trailingTimeZoneRegex = try? NSRegularExpression(

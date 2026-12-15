@@ -2198,6 +2198,37 @@ struct ClaudeCLIUsageTests {
         #expect(parse("soon") == nil)
     }
 
+    @Test("BL-027 usage lines: a progress segment before `resets` (CLI 2.1.345+) still yields the reset date")
+    func progressSegmentBeforeReset() {
+        let now = Self.date(2026, 12, 14, 0, 30)
+        let live = """
+        You are currently using your subscription to power your Claude Code usage
+
+        Current session: 2% used · 6m of 5h · resets Dec 15 at 12am (America/Los_Angeles)
+        Current week (all models): 17% used · day 5 of 7 · resets Dec 16 at 8pm (America/Los_Angeles)
+        Current week (Sonnet only): 4% used • day 5 of 7 | resets Dec 16 at 8pm (America/Los_Angeles)
+        """
+        let windows = ClaudeCodeProvider.parseUsageText(live, now: now).windows
+        #expect(windows.map(\.id) == ["claude-5h", "claude-7d", "claude-7d-sonnet"])
+        #expect(windows.map(\.remainingPercent) == [98, 83, 96])
+        #expect(windows[0].resetState == .scheduled(Self.date(2026, 12, 15, 0)))
+        #expect(windows[1].resetState == .scheduled(Self.date(2026, 12, 16, 20)))
+        #expect(windows[2].resetState == .scheduled(Self.date(2026, 12, 16, 20)))
+
+        let parse = { (line: String) in ClaudeCodeProvider.parseUsageText(line, now: now).windows.first?.resetState }
+        // The old form (no progress segment) is unchanged.
+        #expect(parse("Current week (all models): 17% used · resets Dec 16 at 8pm (America/Los_Angeles)")
+            == .scheduled(Self.date(2026, 12, 16, 20)))
+        // A segment after the reset text does not leak into it.
+        #expect(parse("Current week (all models): 17% used · resets Dec 16 at 8pm (America/Los_Angeles) · extra")
+            == .scheduled(Self.date(2026, 12, 16, 20)))
+        // Hyphenated zones keep working; `presets` is not a reset segment.
+        #expect(parse("Current week (all models): 17% used · day 5 of 7 · resets Dec 16 at 8pm (America/Port-au-Prince)")
+            == .scheduled(Self.date(2026, 12, 16, 20, tz: TimeZone(identifier: "America/Port-au-Prince")!)))
+        #expect(parse("Current week (all models): 17% used · presets Dec 16 at 8pm (UTC)") == .unknown)
+        #expect(parse("Current week (all models): 17% used · day 5 of 7 · resets garbage") == .unknown)
+    }
+
     @Test("Usage lines: Sonnet / Opus / other model weeks, lines without reset, duplicates, overage and Max tier badges")
     func usageLinesAndBadges() throws {
         let now = Self.date(2026, 12, 7, 18, 30)
