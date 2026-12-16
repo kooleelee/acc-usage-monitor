@@ -36,7 +36,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
             throw ProviderError(
                 provider: .antigravity,
                 kind: .cliNotFound,
-                userMessage: "未找到 agy CLI，请确认已安装（应用从访达打开时读不到终端里的 PATH，只在常用目录查找）"
+                userMessage: "未找到 agy 命令行，请确认已安装 Antigravity（应用从访达打开时读不到终端里的 PATH，只在常用目录查找）"
             )
         }
 
@@ -83,11 +83,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
         }
 
         guard let rawText = String(data: result.stdout, encoding: .utf8) else {
-            throw ProviderError(
-                provider: .antigravity,
-                kind: .invalidResponse,
-                userMessage: "Antigravity 返回内容非有效 UTF-8"
-            )
+            throw ProviderError.unrecognizedOutput(provider: .antigravity, diagnosticDetail: "返回内容不是有效的 UTF-8")
         }
 
         return try Self.parseUsageOutput(rawText)
@@ -118,19 +114,13 @@ public struct AntigravityProvider: UsageProvider, Sendable {
             do {
                 decoded = try decoder.decode(AgyUsageEnvelope.self, from: extractedData)
             } catch {
-                throw ProviderError(
+                throw ProviderError.unrecognizedOutput(
                     provider: .antigravity,
-                    kind: .invalidResponse,
-                    userMessage: "Antigravity 额度 JSON 解析失败",
-                    diagnosticDetail: error.localizedDescription
+                    diagnosticDetail: "额度 JSON 解析失败：\(error.localizedDescription)"
                 )
             }
         } else {
-            throw ProviderError(
-                provider: .antigravity,
-                kind: .invalidResponse,
-                userMessage: "Antigravity 输出中未找到有效 JSON"
-            )
+            throw ProviderError.unrecognizedOutput(provider: .antigravity, diagnosticDetail: "输出中未找到有效 JSON")
         }
 
         if let status = decoded.status?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -196,7 +186,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "agy-plan",
                     text: plan,
-                    helpText: "Antigravity 订阅计划：\(plan)"
+                    helpText: "订阅计划：\(plan)"
                 )
             )
         }

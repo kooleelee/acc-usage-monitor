@@ -23,11 +23,13 @@ public enum ProviderID: String, Codable, CaseIterable, Hashable, Sendable {
         }
     }
 
+    /// The command the user runs to sign in; shown in "未登录" messages and copied by the copy button. Always a
+    /// subcommand: a bare `agy` opens an interactive session instead of signing in (BL-029).
     public var loginHint: String {
         switch self {
         case .codex: return "codex login"
         case .claudeCode: return "claude auth login"
-        case .antigravity: return "agy"
+        case .antigravity: return "agy login"
         }
     }
 
@@ -394,8 +396,20 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
         }
     }
 
+    /// Output the app cannot read (wrong format, broken JSON, not UTF-8): one plain-language message for every
+    /// provider, the technical reason only in `diagnosticDetail` (BL-029). Not for "no quota data" answers, which can
+    /// be an account state rather than a CLI update.
+    static func unrecognizedOutput(provider: ProviderID, diagnosticDetail: String? = nil) -> ProviderError {
+        ProviderError(
+            provider: provider,
+            kind: .invalidResponse,
+            userMessage: "未能识别 \(provider.displayName) 额度输出（\(provider.displayName) 版本可能已更新）",
+            diagnosticDetail: diagnosticDetail
+        )
+    }
+
     /// Maps a low-level `ProcessRunnerError` to a provider-specific `ProviderError` (shared by CLI providers).
-    static func from(_ err: ProcessRunnerError, provider: ProviderID, cliNoun: String = "CLI") -> ProviderError {
+    static func from(_ err: ProcessRunnerError, provider: ProviderID) -> ProviderError {
         switch err {
         case .timeout:
             return ProviderError(provider: provider, kind: .timeout, userMessage: "读取 \(provider.displayName) 额度超时")
@@ -412,7 +426,7 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             return ProviderError(
                 provider: provider,
                 kind: .processFailed,
-                userMessage: "无法启动 \(provider.cliName) \(cliNoun)",
+                userMessage: "无法启动 \(provider.cliName) 命令行",
                 diagnosticDetail: detail
             )
         }
@@ -424,7 +438,6 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
         exitCode: Int32? = nil
     ) -> ProviderError {
         let lower = rawDetail.lowercased()
-        let cliName = provider.cliName
         let loginHint = provider.loginHint
 
         let hasHTTP401: Bool = {
@@ -501,11 +514,13 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             )
         }
 
+        // No service name (the menu adds "Codex：" itself; a lowercase "codex" here showed it twice) and no
+        // "请点击重试": the menu row is not clickable, and the widget adds its own retry hint (BL-029).
         let codeSuffix = exitCode.map { "（退出码 \($0)）" } ?? ""
         return ProviderError(
             provider: provider,
             kind: .processFailed,
-            userMessage: "\(cliName) 执行失败\(codeSuffix)，请点击重试",
+            userMessage: "命令行执行失败\(codeSuffix)",
             diagnosticDetail: rawDetail
         )
     }

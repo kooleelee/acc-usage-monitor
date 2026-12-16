@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/app-icon.png" width="128" alt="ACC Usage Monitor app icon"></p>
 
-# ACC Usage Monitor — a macOS desktop widget
+# ACC Usage Monitor — a macOS desktop and menu bar widget
 
 [简体中文](README.md) | English
 
@@ -16,7 +16,9 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 </picture>
 </p>
 
-<p align="center"><sub>Left: standard card · Right: mini card (top) and menu bar strip (bottom) (demo data; follows the system light/dark appearance)</sub></p>
+<p align="center"><sub>Left: standard card · Top right: mini card · Bottom right: menu bar strip (demo data; follows the system light/dark appearance)</sub></p>
+
+<p align="center"><a href="https://github.com/kooleelee/acc-usage-monitor/releases/latest"><b>Download the latest version</b></a> · macOS 14+ · Apple silicon · <a href="#install">How to install</a></p>
 
 ## Features
 
@@ -37,17 +39,23 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 - **At least one CLI installed and signed in.**
   - Codex: `codex`; sign in with `codex login`.
   - Claude Code: `claude`; sign in with `claude auth login`.
-  - Antigravity: `agy`.
-- **Install the CLIs in a common location.** Apps opened from Finder or the Dock don't see the PATH set in your shell, so the app only looks in these places:
-  - `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.volta/bin`
-  - `~/.asdf/shims`, `~/.local/share/mise/shims`, `~/Library/pnpm`, `~/.bun/bin`
-  - Node versions managed by nvm or fnm
-  - `~/.claude/local`
-  - the folder bundled with the Antigravity app
-
-  If a native binary lives elsewhere (for example MacPorts' `/opt/local/bin`), symlink it: `ln -s "$(which codex)" ~/.local/bin/codex`. This isn't recommended for npm-installed CLIs, which may then fail to find `node`.
+  - Antigravity: `agy`; sign in with `agy login`.
+- **Install the CLIs in a common location.** Apps opened from Finder or the Dock don't see the PATH set in your shell, so the app only looks in common folders. These cover Homebrew, npm, nvm and the like; see "Can't find a CLI?" below for the full list.
 - **First launch.** Only services whose CLI is installed are switched on. The others are marked 「（未安装）」 (not installed) in the 「监控服务」 (Services) menu; see [Where the menu is](#where-the-menu-is). If you install a CLI later, either tick it in that menu, or quit and reopen the app. Once you have picked services yourself, your choice always wins.
 - **Proxy.** An HTTP/HTTPS proxy set in System Settings → Network → Proxies is passed to the CLIs. PAC files and SOCKS proxies are not; for those, configure the proxy in the CLI itself.
+
+<details>
+<summary>Can't find a CLI? See every folder the app checks</summary>
+
+- `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.volta/bin`
+- `~/.asdf/shims`, `~/.local/share/mise/shims`, `~/Library/pnpm`, `~/.bun/bin`
+- Node versions managed by nvm or fnm
+- `~/.claude/local`
+- the folder bundled with the Antigravity app
+
+If a native binary lives elsewhere (for example MacPorts' `/opt/local/bin`), symlink it: `ln -s "$(which codex)" ~/.local/bin/codex`. This isn't recommended for npm-installed CLIs, which may then fail to find `node`.
+
+</details>
 
 ### Install
 
@@ -57,6 +65,10 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
    2. Open System Settings → Privacy & Security. Near the bottom you'll see that 「ACC用量监测」 was blocked; click **Open Anyway**. When asked again, click **Open Anyway** and enter your login password.
    3. After that it opens normally.
 3. The widget appears at the top right of the desktop, and the menu bar shows each service's icon with its 5-hour/weekly quota.
+
+**Upgrading.** Quit the app from its menu first: while the old version is still running, opening the new copy just brings the old one back. Then replace the app in Applications with the new one; your settings are kept. If macOS blocks the new version the first time you open it, repeat step 2 and click **Open Anyway** again.
+
+**New-version notifications.** The app itself never goes online, so it doesn't check for updates. To hear about new versions, click **Watch → Custom → Releases** at the top of the GitHub page. What changed in each version is on the [Releases page](https://github.com/kooleelee/acc-usage-monitor/releases).
 
 ### Where the menu is
 
@@ -89,7 +101,7 @@ Check every enabled data source from the command line:
 ./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
 ```
 
-It exits with `0` when every enabled source works, and `1` with redacted diagnostics otherwise.
+If you installed from Releases, run `/Applications/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe` instead. It exits with `0` when every enabled source works, and `1` with redacted diagnostics otherwise.
 
 ## Known limitations
 

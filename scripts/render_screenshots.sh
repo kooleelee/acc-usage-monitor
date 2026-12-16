@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 重新生成说明书截图 docs/images/widget-snapshot-{light,dark}.png（BL-028）。
+# 重新生成说明书截图 docs/images/widget-snapshot-{light,dark}.png（BL-028）与 GitHub 社交预览图 social-preview.png（BL-029）。
 # 改动卡片、极简卡片或菜单栏横条的外观后运行一次，再肉眼核对两张图。
 # 用的是应用自己的视图代码（Sources/ACCUsageMonitor，除 main.swift / ProbeCommand.swift），演示数据见 render_screenshots.swift。
 set -euo pipefail
@@ -26,3 +26,8 @@ cp "$IMG/widget-snapshot-light.png" "$WORK/bg-light.png"
 cp "$IMG/widget-snapshot-dark.png" "$WORK/bg-dark.png"
 "$WORK/render" "$IMG/widget-snapshot-light.png" "$IMG/widget-snapshot-dark.png" "$WORK/bg-light.png" "$WORK/bg-dark.png"
 echo "已生成：$IMG/widget-snapshot-light.png 与 widget-snapshot-dark.png（README 中 width 与画布宽度一致时无需改动）"
+
+# GitHub 社交预览图由浅色截图合成（BL-029）；图片有变化时要在 GitHub 网页上重新上传。
+swiftc -O -swift-version 6 "$ROOT_DIR/scripts/render_social_preview.swift" -o "$WORK/social"
+"$WORK/social" "$IMG"
+echo "已生成：$IMG/social-preview.png（如与上次不同，需在 GitHub 仓库 Settings → General → Social preview 重新上传）"

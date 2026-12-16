@@ -45,7 +45,7 @@ public struct CodexProvider: UsageProvider, Sendable {
             throw ProviderError(
                 provider: .codex,
                 kind: .cliNotFound,
-                userMessage: "未找到 codex CLI，请确认已安装（应用从访达打开时读不到终端里的 PATH，只在常用目录查找）"
+                userMessage: "未找到 codex 命令行，请确认已安装 Codex（应用从访达打开时读不到终端里的 PATH，只在常用目录查找）"
             )
         }
 
@@ -106,7 +106,7 @@ public struct CodexProvider: UsageProvider, Sendable {
             throw ProviderError(
                 provider: .codex,
                 kind: .processFailed,
-                userMessage: "无法启动 codex CLI",
+                userMessage: "无法启动 codex 命令行",
                 diagnosticDetail: error.localizedDescription
             )
         }
@@ -387,19 +387,13 @@ public struct CodexProvider: UsageProvider, Sendable {
             do {
                 response = try decoder.decode(JSONRPCRateLimitsResponse.self, from: lineData)
             } catch {
-                throw ProviderError(
+                throw ProviderError.unrecognizedOutput(
                     provider: .codex,
-                    kind: .invalidResponse,
-                    userMessage: "Codex 额度数据格式异常",
-                    diagnosticDetail: error.localizedDescription
+                    diagnosticDetail: "额度数据格式异常：\(error.localizedDescription)"
                 )
             }
             guard let result = response.result else {
-                throw ProviderError(
-                    provider: .codex,
-                    kind: .invalidResponse,
-                    userMessage: "Codex 响应缺少 result 字段"
-                )
+                throw ProviderError.unrecognizedOutput(provider: .codex, diagnosticDetail: "响应缺少 result 字段")
             }
             return .rateLimits(try parseRateLimitsResult(result, now: now))
         }
@@ -438,7 +432,7 @@ public struct CodexProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "codex-plan",
                     text: plan,
-                    helpText: "Codex 订阅计划：\(plan)"
+                    helpText: "订阅计划：\(plan)"
                 )
             )
         }

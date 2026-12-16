@@ -45,7 +45,7 @@
 | `Sources/ACCUsageMonitorCore/QuotaPresentation.swift` | 五档颜色 `QuotaTier`、格子样式（档位 / 旧数据）、卡片样式与菜单栏横条数据（`BL-019`，有单测） |
 | `Sources/ACCUsageMonitor/ProbeCommand.swift` | 命令行 `--probe` 自检入口（遵循已启用服务配置并输出脱敏诊断） |
 | `Sources/ACCUsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
-| `scripts/render_screenshots.sh` | 重新生成说明书截图 `docs/images/widget-snapshot-{light,dark}.png`：用应用自己的视图代码 + 演示数据在屏幕外渲染深浅两张（`BL-028`）；改动卡片、极简卡片或菜单栏横条外观后运行一次并肉眼核对 |
+| `scripts/render_screenshots.sh` | 重新生成说明书截图 `docs/images/widget-snapshot-{light,dark}.png`：用应用自己的视图代码 + 演示数据在屏幕外渲染深浅两张（`BL-028`）；改动卡片、极简卡片或菜单栏横条外观后运行一次并肉眼核对。随后由 `scripts/render_social_preview.swift` 合成 GitHub 社交预览图 `docs/images/social-preview.png`（`BL-029`）；这张图有变化时，提醒用户在 GitHub 网页 Settings → General → Social preview 重新上传（没有命令行接口） |
 | `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用；先画 `.iconset` 再交给系统 `iconutil` 封装。改图标后用 `--png docs/images/app-icon.png 256` 同步说明书顶部图标） |
 | `Tests/ACCUsageMonitorCoreTests/` | Swift Testing 单元测试：`ACCUsageMonitorCoreTests.swift`（示例回归，含真实子进程、脱敏与历次审计回归）+ 三个属性测试文件（见 `docs/PROPERTY_TESTS.md`）；测试数量以 `build_app.sh` 输出为准 |
 
@@ -148,9 +148,18 @@
    git rm -rq . && git -C <本仓库> archive vX.Y.Z | tar -x -C .
    git add -A && git -c user.name=koolee -c user.email=32923434+kooleelee@users.noreply.github.com commit -m "release: vX.Y.Z"
    git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin main vX.Y.Z
-   gh release create vX.Y.Z <本仓库>/dist/ACCUsageMonitor-vX.Y.Z-macOS-arm64.zip --repo kooleelee/acc-usage-monitor --title vX.Y.Z --notes-file <该版本 CHANGELOG 段落>
+   gh release create vX.Y.Z <本仓库>/dist/ACCUsageMonitor-vX.Y.Z-macOS-arm64.zip --repo kooleelee/acc-usage-monitor --title vX.Y.Z --notes-file <按下面写法写的发版说明>
    ```
    推送前先扫描快照：不得含密钥、真实邮箱或本机路径（`/Users/<真实用户名>`）。提交作者只用 GitHub 的 noreply 邮箱。
+   - **发版说明不照抄 `CHANGELOG.md`**（`BL-029`）：更新日志是给维护者的完整记录，下载的人只关心和自己有关的变化。写 3–4 条中文要点（只写用户能感知的变化，不写 `BL-XXX` / 审计编号、测试项数、内部脚本名），再写 1–3 行英文摘要。格式：
+     ```markdown
+     ### 更新内容
+     - …
+
+     ### English
+     - …
+     ```
+   - **不手抄 SHA-256**：GitHub 会在下载包旁自动显示校验值。上传后核对它与 `release.sh` 打印的值一致：`gh api repos/kooleelee/acc-usage-monitor/releases/tags/vX.Y.Z --jq '.assets[].digest'`。
 
 ---
 

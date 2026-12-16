@@ -81,7 +81,7 @@ public struct MenuBarStripItem: Equatable, Sendable {
     public enum Cell: Equatable, Sendable {
         /// 百分比数字（不带 %）。
         case percent(Int, QuotaCellStyle)
-        /// 已用完：显示多久后恢复（一位单位、向上取整）。
+        /// 已用完：显示多久后恢复（与标准卡片同一写法、精确到分钟，如 `2h28m`，`BL-024`）。
         case recovering(String?)
     }
 

@@ -521,7 +521,7 @@ struct WidgetView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(errorTooltip(for: error, actionHint: "显示的是旧数据。点击\(isExpanded ? "收起" : "查看")重试操作"))
+        .help(errorTooltip(for: error, actionHint: "显示的是旧数据。\(isExpanded ? "点击收起" : "点击展开原因与重试")"))
         .accessibilityLabel("\(providerID.displayName) 刷新失败，显示的是旧数据，点击\(isExpanded ? "收起" : "展开")详情")
     }
 

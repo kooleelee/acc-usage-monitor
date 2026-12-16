@@ -238,7 +238,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         do {
             usage = try await usageRun.value
         } catch let err as ProcessRunnerError {
-            throw ProviderError.from(err, provider: .claudeCode, cliNoun: "命令行")
+            throw ProviderError.from(err, provider: .claudeCode)
         }
 
         // Sequential (never concurrent with /usage) so two claude processes never race on token renewal.
@@ -427,12 +427,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                     diagnosticDetail: snippet.isEmpty ? nil : snippet
                 )
             }
-            throw ProviderError(
-                provider: .claudeCode,
-                kind: .invalidResponse,
-                userMessage: "未能识别 Claude Code 额度输出（Claude Code 版本可能已更新）",
-                diagnosticDetail: snippet.isEmpty ? nil : snippet
-            )
+            throw ProviderError.unrecognizedOutput(provider: .claudeCode, diagnosticDetail: snippet.isEmpty ? nil : snippet)
         }
 
         var detail = snippet.isEmpty ? stderrText : snippet
@@ -639,7 +634,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "claude-plan",
                     text: plan,
-                    helpText: "Claude Code 订阅计划：\(plan)"
+                    helpText: "订阅计划：\(plan)"
                 )
             )
         }
@@ -651,7 +646,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 ProviderBadge(
                     id: "claude-extra-usage",
                     text: "超额中",
-                    helpText: "Claude Code 当前正在使用超额按量计费"
+                    helpText: "正在使用超额按量计费"
                 )
             )
         }
@@ -676,7 +671,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             return ProviderBadge(
                 id: "claude-tier-multiplier",
                 text: "\(factor)×",
-                helpText: "Claude 订阅额度倍率：\(factor)×"
+                helpText: "额度倍率：\(factor)×"
             )
         }
         return nil

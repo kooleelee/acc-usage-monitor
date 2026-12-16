@@ -1,10 +1,10 @@
 <p align="center"><img src="docs/images/app-icon.png" width="128" alt="ACC 用量监测应用图标"></p>
 
-# ACC 用量监测 — Mac 桌面小组件
+# ACC 用量监测 — Mac 桌面与菜单栏额度小组件
 
 简体中文 | [English](README.en.md)
 
-一款轻量级原生 SwiftUI + AppKit macOS 桌面小组件，实时监测 **Codex**、**Claude Code** 与 **Antigravity** 的剩余额度与重置倒计时。名字里的 **ACC** 就是这三家的首字母（**A**ntigravity · **C**laude Code · **C**odex）。
+一款轻量级原生 macOS 小组件（SwiftUI + AppKit），在桌面和菜单栏实时显示 **Codex**、**Claude Code** 与 **Antigravity** 的剩余额度与重置倒计时。名字里的 **ACC** 就是这三家的首字母（**A**ntigravity · **C**laude Code · **C**odex）。
 
 <p align="center">
 <picture>
@@ -14,24 +14,25 @@
 </picture>
 </p>
 
-<p align="center"><sub>左：标准卡片　右：极简卡片（上）与菜单栏额度横条（下）（演示数据，深浅外观跟随系统）</sub></p>
+<p align="center"><sub>左：标准卡片 · 右上：极简卡片 · 右下：菜单栏额度横条（演示数据，深浅外观跟随系统）</sub></p>
+
+<p align="center"><a href="https://github.com/kooleelee/acc-usage-monitor/releases/latest"><b>下载最新版本</b></a> · macOS 14+ · Apple 芯片 · <a href="#安装步骤">安装步骤</a></p>
 
 ## 功能特性
 
 - **三家官方本地数据源（免手动填 Cookie / Token）**
   - **Codex**：通过 `codex app-server --stdio` 的 `account/rateLimits/read` JSON-RPC 接口实时读取 5 小时与每周剩余额度、订阅计划及免费重置次数。
-  - **Claude Code**：调用 Claude Code 官方命令行的本地命令 `claude -p "/usage"`（0 token，隔离运行：不加载用户设置/Hooks/插件/MCP、禁用工具、不保存会话）读取 5 小时、每周与 Sonnet/Opus 专项额度，套餐取自 `claude auth status --json`；登录与凭证续期完全由 Claude Code 自己负责，本应用不读取任何凭证、不访问钥匙串（Claude Code 登录有硬性到期日，到期后需运行 `claude auth login`；断网时 CLI 可能返回其 1 小时内的本地快照）。
+  - **Claude Code**：调用 Claude Code 官方命令行的本地命令 `claude -p "/usage"`（0 token，隔离运行：不加载用户设置/Hooks/插件/MCP、禁用工具、不保存会话）读取 5 小时、每周与 Sonnet/Opus 专项额度，套餐取自 `claude auth status --json`；登录与凭证续期由 Claude Code 自己负责。
   - **Antigravity**：通过 `agy usage --json` 实时读取 **Gemini** 的 5 小时及每周剩余额度与重置时间（样式与 Codex / Claude Code 对齐）。
 - **可配置监控服务（零多余后台请求）**
   - 在菜单栏或小组件「监控服务」菜单中可按需开关任意服务组合（0/1/2/3）；停用后立即取消在途请求并彻底停止该服务的轮询与定时器。
-- **一眼看清哪里要注意（C1 Liquid Glass 卡片）**
+- **一眼看清哪里要注意**
   - 颜色只按剩余百分比分五档：50% 以上不上色，低于 50% 数字变黄，低于 30% 整格变黄，低于 10% 整格变红，用完显示沙漏和多久恢复（精确到分钟，如 `2h28m`，菜单栏与极简卡片也一样）；每个格子只看自己的剩余量；刷新失败显示的旧数据是灰色虚线框。
   - 文字精简到最少：只有 `5小时 | 每周` 两个列标题与 `Codex` / `Claude` / `Agy`，更新时间与刷新按钮鼠标移上去才出现；套餐等信息放在悬停说明里。
   - 两种卡片样式（菜单「卡片样式」切换）：**标准**，或只有图标和数字的竖排**极简**小卡片。外观自动跟随 macOS 系统明暗模式，支持 **贴在桌面 / 始终置顶** 切换。
-  - 顶部锚点坐标记忆，切出/恢复窗口位置自动贴边夹取且保护外接屏坐标。
-- **低能耗与安全加固**
-  - 菜单栏以「三家图标 + 5小时/每周」横条展示两个额度，按同样的五档上色；自适应倒计时定时器（0 / 600s / 60s，悬停时显示的更新时间随之走字）、额度重置后自动补刷一次、锁屏/息屏自动停表与唤醒自动补刷。
-  - 环境变量白名单、路径 `..`/软链校验、子进程输出限长/超时/单飞、全面脱敏诊断与 `privacy: .private` 系统日志、目录 fd 钉扎缓存（`0700`/`0600`）与分组件 Hardened Runtime 签名。
+  - 记住小组件的位置；换屏或分辨率变化时自动挪回屏幕可见范围内。
+- **菜单栏横条**：每个服务显示图标与「5小时/每周」两个数字（如 `92/28`），按同样的五档上色。
+- **低能耗**：倒计时定时器按显示内容自适应（悬停时显示的更新时间随之走字），锁屏、息屏时停表，唤醒后自动补刷；额度重置后自动补刷一次。
 
 ## 系统要求与安装
 
@@ -39,10 +40,19 @@
 - **至少装好并登录一个命令行工具**（本应用只读取它们给出的额度，不需要填写任何账号或密钥）：
   - Codex：`codex`（登录：`codex login`）
   - Claude Code：`claude`（登录：`claude auth login`）
-  - Antigravity：`agy`
-- **命令行要装在常用位置**：从「访达」或程序坞打开的应用读不到终端里的 PATH 设置，所以只会在这些位置查找：`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin`、`~/.npm-global/bin`、`~/.volta/bin`、`~/.asdf/shims`、`~/.local/share/mise/shims`、`~/Library/pnpm`、`~/.bun/bin`、nvm / fnm 管理的 Node 版本目录、`~/.claude/local`，以及 Antigravity 应用自带的目录。如果装在别处（例如 MacPorts 的 `/opt/local/bin`），对原生程序可以建一个软链：`ln -s "$(which codex)" ~/.local/bin/codex`（用 npm 安装的命令行不建议这样做，可能找不到 `node`）。
+  - Antigravity：`agy`（登录：`agy login`）
+- **命令行要装在常用位置**：从「访达」或程序坞打开的应用读不到终端里的 PATH 设置，所以只在常用目录里查找，Homebrew、npm、nvm 等常见安装位置都已包含（完整清单见下方「找不到命令行？」）。
 - 首次启动时只开启本机已安装的服务；没安装的服务在「监控服务」菜单里标为「（未安装）」。装好后，直接在「监控服务」里勾选它即可；也可以从菜单栏图标选「退出」再重新打开应用，让它自动识别（手动勾选过服务后以你的选择为准）。
 - **代理**：如果在「系统设置 → 网络 → 代理」里设置了 HTTP / HTTPS 代理，查询时会自动沿用；自动代理配置（PAC）和 SOCKS 代理不会沿用，这种情况请在命令行工具自己的配置里设置代理。
+
+<details>
+<summary>找不到命令行？查看全部查找位置</summary>
+
+本应用会在这些位置查找：`/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin`、`~/.npm-global/bin`、`~/.volta/bin`、`~/.asdf/shims`、`~/.local/share/mise/shims`、`~/Library/pnpm`、`~/.bun/bin`、nvm / fnm 管理的 Node 版本目录、`~/.claude/local`，以及 Antigravity 应用自带的目录。
+
+如果装在别处（例如 MacPorts 的 `/opt/local/bin`），对原生程序可以建一个软链：`ln -s "$(which codex)" ~/.local/bin/codex`（用 npm 安装的命令行不建议这样做，可能找不到 `node`）。
+
+</details>
 
 ### 安装步骤
 
@@ -54,11 +64,16 @@
 3. 打开后桌面右上角会出现小组件，菜单栏会显示各服务的图标和「5小时/每周」剩余额度。
 4. **菜单在哪**：点菜单栏上的额度横条、右键点小组件，或把鼠标移到小组件上、点右上角出现的「···」，都能打开同一套菜单（立即刷新、监控服务、卡片样式、窗口层级、自动刷新频率、退出等）。
 
+**升级**：先在菜单里选「退出」（旧版还开着时替换，打开的仍会是旧版），再用新版替换「应用程序」里的旧版，设置会保留。如果新版第一次打开又被拦截，按上面第 2 步再点一次「仍要打开」。
+
+**新版本通知**：本应用自己不联网，不会检查更新。想第一时间收到新版本，可以在 GitHub 页面右上角点 **Watch → Custom → Releases**；每个版本改了什么，见 [Releases 页面](https://github.com/kooleelee/acc-usage-monitor/releases) 或 [CHANGELOG](CHANGELOG.md)。
+
 ## 构建、测试与运行
 
+只需要 Apple Command Line Tools，不需要 Xcode。
+
 ```bash
-chmod +x scripts/build_app.sh scripts/release.sh
-TMPDIR=/tmp ./scripts/build_app.sh
+TMPDIR=/tmp ./scripts/build_app.sh   # 单元测试（Swift Testing）+ Release 编译 + 签名校验
 open dist/ACC用量监测.app
 ```
 
@@ -70,7 +85,7 @@ open dist/ACC用量监测.app
 ./dist/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
 ```
 
-全部已启用数据源正常时返回退出码 `0`，任一失败返回 `1` 并打印脱敏诊断详情。
+从 Releases 下载安装的，把路径换成 `/Applications/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe`。全部已启用数据源正常时返回退出码 `0`，任一失败返回 `1` 并打印脱敏诊断详情。
 
 ## 已知限制
 
@@ -95,19 +110,9 @@ open dist/ACC用量监测.app
 
 ### 关于仓库里的 AI 协作文档
 
-本项目由一位非技术产品负责人通过与 AI 编程助手对话完成开发与维护。`AGENTS.md`、`CLAUDE.md` 以及 `docs/` 下的操作手册、审计规范和需求池，是写给 AI 助手看的工作规则（会被 Codex、Claude Code、Antigravity 等工具自动读取）。普通使用者和贡献者不需要阅读它们；如果你也用 AI 助手参与开发，它们能让助手直接遵守本项目的构建、测试和安全约定。
+本项目由一位非技术产品负责人通过与 AI 编程助手对话完成开发与维护。`AGENTS.md`、`CLAUDE.md` 以及 `docs/` 下的操作手册、审计规范和需求池，是写给 AI 助手看的工作规则（会被 Codex、Claude Code、Antigravity 等工具自动读取）。普通使用者和贡献者不需要阅读它们；如果你也用 AI 助手参与开发，它们能让助手直接遵守本项目的构建、测试和安全约定。项目负责人与交接人请从 [docs/USER_GUIDE.md](docs/USER_GUIDE.md) 开始。
 
 ## 许可证与声明
 
 - 本项目使用 [MIT 许可证](LICENSE)。
 - 本项目为个人开源作品，与 OpenAI、Anthropic、Google 没有任何关联；Codex、Claude、Claude Code、Gemini、Antigravity 是其各自所有者的商标。各服务的额度数据以官方为准。
-
-## 文档导航
-
-- **非技术负责人与交接说明书（首读）**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- **AI 自动加载总纲**：[AGENTS.md](AGENTS.md)（Antigravity / Codex）｜[CLAUDE.md](CLAUDE.md)（Claude Code）
-- **AI 版本管理与迭代操作手册**：[docs/AGENT_PLAYBOOK.md](docs/AGENT_PLAYBOOK.md)
-- **更新日志**：[CHANGELOG.md](CHANGELOG.md)
-- **产品需求池（Backlog）**：[docs/BACKLOG.md](docs/BACKLOG.md)
-- **Git / SemVer 技术参考**：[docs/RELEASE_WORKFLOW.md](docs/RELEASE_WORKFLOW.md)
-- **三阶段审计规范（AI 自动读取）**：[docs/SWARM_AUDIT_PROMPT.md](docs/SWARM_AUDIT_PROMPT.md)

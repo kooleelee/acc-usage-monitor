@@ -2641,8 +2641,8 @@ struct DeferredBatchOneTests {
         #expect(named.messageWithProviderName == "已取消 Claude Code 刷新")
         let unnamed = ProviderError(provider: .claudeCode, kind: .processFailed, userMessage: "无法启动 claude 命令行")
         #expect(unnamed.messageWithProviderName == "Claude Code：无法启动 claude 命令行")
-        let agy = ProviderError(provider: .antigravity, kind: .cliNotFound, userMessage: "未找到 agy CLI")
-        #expect(agy.messageWithProviderName == "Antigravity：未找到 agy CLI")
+        let agy = ProviderError(provider: .antigravity, kind: .cliNotFound, userMessage: "未找到 agy 命令行")
+        #expect(agy.messageWithProviderName == "Antigravity：未找到 agy 命令行")
         #expect(ClaudeCodeProvider.modelCallPausedError().kind == .paused)
     }
 
@@ -3723,5 +3723,152 @@ struct LegacyPreferenceMigrationTests {
         let err = await task.value
         #expect(err?.kind == .cancelled)
         #expect(err?.provider == .claudeCode)
+    }
+}
+
+// MARK: - BL-029 Wording: sign-in commands, error messages and tooltips
+
+@Suite("BL-029 wording")
+struct WordingPolishTests {
+    @Test("BL-029: every sign-in hint is a subcommand of its CLI; Antigravity's is agy login")
+    func loginHintsAreSubcommands() {
+        #expect(ProviderID.antigravity.loginHint == "agy login")
+        for id in ProviderID.allCases {
+            // A bare CLI name (the old `agy`) opens an interactive session instead of signing in.
+            #expect(id.loginHint.hasPrefix(id.cliName + " "), "\(id): \(id.loginHint)")
+        }
+        let err = ProviderError.classifyFailure(provider: .antigravity, rawDetail: "Not authenticated: please run agy login")
+        #expect(err.kind == .authRequired)
+        #expect(err.suggestsLoginCommand)
+        #expect(err.userMessage == "Antigravity 未登录或会话已过期，请在终端运行 agy login 重新登录")
+    }
+
+    @Test("BL-029: the generic failure names the service once and asks for no click")
+    func genericFailureWording() {
+        for id in ProviderID.allCases {
+            let withCode = ProviderError.classifyFailure(provider: id, rawDetail: "something broke", exitCode: 1)
+            #expect(withCode.kind == .processFailed)
+            #expect(withCode.userMessage == "命令行执行失败（退出码 1）")
+            // The menu adds the service name itself; the old lowercase "codex 执行失败" made it appear twice.
+            #expect(withCode.menuSummary == "\(id.displayName)：命令行执行失败（退出码 1）")
+            // The menu row is not clickable, and the widget appends its own retry hint.
+            #expect(!withCode.userMessage.contains("点击"))
+            #expect(withCode.diagnosticDetail == "something broke")
+            #expect(ProviderError.classifyFailure(provider: id, rawDetail: "something broke").userMessage == "命令行执行失败")
+        }
+    }
+
+    @Test("BL-029: launch and not-installed errors say 命令行 (never CLI) and name what to install")
+    func commandLineWordingIsUniform() async throws {
+        for id in ProviderID.allCases {
+            #expect(ProviderError.from(.launchFailed("boom"), provider: id).userMessage == "无法启动 \(id.cliName) 命令行")
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("um-bl029-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let missing = dir.appendingPathComponent("nope").path
+        let providers: [any UsageProvider] = [
+            CodexProvider(timeoutSeconds: 5, testExecutablePath: missing),
+            ClaudeCodeProvider(timeoutSeconds: 5, testExecutablePath: missing),
+            AntigravityProvider(timeoutSeconds: 5, testExecutablePath: missing),
+        ]
+        for provider in providers {
+            do {
+                _ = try await provider.fetch()
+                Issue.record("Expected cliNotFound for \(provider.id)")
+            } catch let err as ProviderError {
+                #expect(err.kind == .cliNotFound)
+                let id = provider.id
+                #expect(err.userMessage.hasPrefix("未找到 \(id.cliName) 命令行，请确认已安装 \(id.displayName)（"), "\(err.userMessage)")
+                #expect(!err.userMessage.contains("CLI"))
+            }
+        }
+    }
+
+    @Test("BL-029: unreadable output gets one plain message; the technical reason stays in the details")
+    func unrecognizedOutputWording() throws {
+        // Codex: an answer without `result`, and one whose quota field has the wrong type.
+        for line in [
+            #"{"jsonrpc":"2.0","id":2}"#,
+            #"{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":{"usedPercent":true,"windowDurationMins":300}}}}"#,
+        ] {
+            do {
+                _ = try CodexProvider.parseJSONRPCLine(Data(line.utf8))
+                Issue.record("Expected invalidResponse for \(line)")
+            } catch let err as ProviderError {
+                #expect(err.kind == .invalidResponse)
+                #expect(err.userMessage == "未能识别 Codex 额度输出（Codex 版本可能已更新）")
+                #expect(err.diagnosticDetail?.isEmpty == false)
+            }
+        }
+
+        // Antigravity: no JSON at all, and JSON of the wrong shape.
+        for raw in ["agy: unexpected banner text", #"{"status": 5}"#] {
+            do {
+                _ = try AntigravityProvider.parseUsageOutput(raw)
+                Issue.record("Expected invalidResponse for \(raw)")
+            } catch let err as ProviderError {
+                #expect(err.kind == .invalidResponse)
+                #expect(err.userMessage == "未能识别 Antigravity 额度输出（Antigravity 版本可能已更新）")
+                #expect(err.diagnosticDetail?.isEmpty == false)
+            }
+        }
+
+        // Claude keeps the wording the other two now share.
+        #expect(ProviderError.unrecognizedOutput(provider: .claudeCode).userMessage
+            == "未能识别 Claude Code 额度输出（Claude Code 版本可能已更新）")
+
+        // An answer that parsed but holds no quota can be an account state, not a CLI update: keep its own wording.
+        do {
+            _ = try AntigravityProvider.parseUsageOutput(#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#)
+            Issue.record("Expected invalidResponse for empty groups")
+        } catch let err as ProviderError {
+            #expect(err.kind == .invalidResponse)
+            #expect(!err.userMessage.contains("版本可能已更新"))
+        }
+    }
+
+    @Test("BL-029: plan and quota badges do not repeat the service name that leads the tooltip")
+    func badgeTooltipsSkipServiceName() throws {
+        let codexLine = """
+        {"jsonrpc":"2.0","id":2,"result":{"rateLimitResetCredits":{"availableCount":2},"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800003600}}}}
+        """
+        guard case let .rateLimits(codex) = try CodexProvider.parseJSONRPCLine(
+            Data(codexLine.utf8), now: Date(timeIntervalSince1970: 1_800_000_000)
+        ) else {
+            Issue.record("Expected .rateLimits")
+            return
+        }
+        #expect(codex.badges.map(\.helpText) == ["订阅计划：Plus", "可用免费额度重置次数：2"])
+
+        let agy = try AntigravityProvider.parseUsageOutput("""
+        {"status":"SUCCESS","command":{"data":{"tier":"ultra","reset_credits":3,"groups":[{"name":"Gemini Models","buckets":[{"id":"b1","window":"5h","remaining_fraction":0.8,"reset_time":"2030-01-01T00:00:00Z"}]}]}}}
+        """)
+        #expect(agy.badges.map(\.helpText) == ["订阅计划：Ultra", "可用免费额度重置次数：3"])
+
+        let claudeText = """
+        You are currently using your overages to power your Claude Code usage.
+
+        Current session: 21% used · resets Dec 7 at 10:30pm (America/Los_Angeles)
+        Current week (all models): 14% used · resets Dec 9 at 8pm (America/Los_Angeles)
+        """
+        let claudeResult = try JSONSerialization.data(withJSONObject: [
+            "type": "result", "subtype": "success", "is_error": false,
+            "num_turns": 0, "total_cost_usd": 0, "result": claudeText, "local_command": "usage",
+        ] as [String: Any])
+        let claude = try ClaudeCodeProvider.parseUsageCommandOutput(
+            stdout: claudeResult, stderr: Data(), exitCode: 0,
+            authStatus: ClaudeAuthStatus(loggedIn: true, subscriptionType: "max", planTier: "default_claude_max_5x"),
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        #expect(claude.badges.map(\.helpText) == ["订阅计划：Max", "额度倍率：5×", "正在使用超额按量计费"])
+
+        let serviceNames = ProviderID.allCases.flatMap { [$0.displayName, $0.menuBarPrefix] }
+        for badge in codex.badges + agy.badges + claude.badges {
+            let help = badge.helpText ?? ""
+            #expect(!serviceNames.contains(where: { help.contains($0) }), "\(help)")
+        }
     }
 }

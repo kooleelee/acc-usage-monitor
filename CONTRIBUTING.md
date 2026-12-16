@@ -21,7 +21,10 @@
 - 提交信息使用 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/)（如 `fix: …`、`feat: …`），并在 `CHANGELOG.md` 的 `[Unreleased]` 下记一笔。
 
 ### 报告问题
-- 提 Issue 时请附上 macOS 版本、出问题的服务，以及 `--probe` 的输出（已脱敏，但发出前仍请自己看一遍）。
+- 提 Issue 时请附上 macOS 版本、出问题的服务，以及 `--probe` 自检的输出（已脱敏，但发出前仍请自己看一遍）。从 Releases 安装的，在「终端」里运行：
+  ```bash
+  /Applications/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
+  ```
 - **安全问题请不要公开提 Issue**，请使用仓库的私密漏洞报告（GitHub「Security → Report a vulnerability」）。
 
 ### 使用 AI 助手开发
@@ -51,7 +54,10 @@ Thanks for helping improve ACC Usage Monitor! Please keep the following in mind.
 - Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix: …`, `feat: …`) and add a line under `[Unreleased]` in `CHANGELOG.md`.
 
 ### Reporting issues
-- Please include your macOS version, the affected service and the output of `--probe`. That output is redacted, but please read it yourself before posting.
+- Please include your macOS version, the affected service and the output of `--probe`. That output is redacted, but please read it yourself before posting. If you installed from Releases, run this in Terminal:
+  ```bash
+  /Applications/ACC用量监测.app/Contents/MacOS/ACCUsageMonitor --probe
+  ```
 - **Please don't report security issues publicly.** Use the repository's private vulnerability reporting instead (GitHub → Security → Report a vulnerability).
 
 ### Working with AI assistants

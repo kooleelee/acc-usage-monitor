@@ -152,6 +152,6 @@
 
 `UX-1`、`UX-2`、`UX-3`、`SEC-1`、`SEC-2`、`SEC-3`、`RU-1`、`RU-2`、`V2-1`、`V2-2`、`V-03`、`BL-009`。
 
-### F. 已登记延后（见 `CHANGELOG.md` 的 Known-Deferred）
+### F. 已登记延后
 
-`C-01`、`C-02`、`V-07`、`V-08`（剩余）、`V-09`、`QUAL-4`、`QUAL-2`、`ARCH-1`、`B19-SLOT`、`B19-A11Y`、`B19-LINK`、`B19-TIDY`、`B19-OVERMASK`、`B20-TIMEONLY`。（`B19-MINI` 已在 v1.5.5 修复；`B19-CLOCK` 已随 `BL-024` 修复；`B20-STDERRCUT` 已在 `BL-025` 修复。）
+以 [`CHANGELOG.md`](../CHANGELOG.md) 的 `Known-Deferred` 清单为准，这里不再抄写编号（两处各记一份容易不一致，`BL-029`）。已修复的旧延后项：`B19-MINI`（v1.5.5）、`B19-CLOCK`（随 `BL-024`）、`B20-STDERRCUT`（`BL-025`）。
