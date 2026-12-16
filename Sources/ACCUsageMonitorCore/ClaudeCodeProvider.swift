@@ -72,6 +72,11 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         /// Last plan / login state read, reused when the lookup is skipped, so a caller that joins (or rejoins, e.g. a
         /// manual refresh replacing the automatic one) at the last moment still gets the plan badge.
         var lastAuth: ClaudeAuthStatus?
+        /// When `lastAuth` was read; within `authReuseSeconds` a run may answer before claude exits (BL-028).
+        var lastAuthAt: Date?
+        /// The previous run's claude process, still finishing on its own after its answer was used (BL-028). The next
+        /// run waits for it, so two claude processes never overlap.
+        var tail: Task<Void, Never>?
     }
 
     private let timeoutSeconds: TimeInterval
@@ -79,6 +84,9 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     private let customExecutablePath: String?
     private let allowTempExecutableForTesting: Bool
     private let testSourceEnv: [String: String]?
+    /// How long a plan / login lookup is reused. Within it a run returns as soon as claude prints its complete answer:
+    /// claude keeps going about 2 seconds after that before exiting on its own (BL-028, measured 2.4–5.5 s → ~0.6 s).
+    private let authReuseSeconds: TimeInterval
     private let runState = OSAllocatedUnfairLock(initialState: RunState())
 
     public init(timeoutSeconds: TimeInterval = 30, customExecutablePath: String? = nil) {
@@ -87,16 +95,19 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         self.customExecutablePath = customExecutablePath
         self.allowTempExecutableForTesting = false
         self.testSourceEnv = nil
+        self.authReuseSeconds = 3600
     }
 
     init(
         timeoutSeconds: TimeInterval = 30,
         authTimeoutSeconds: TimeInterval = 10,
         testExecutablePath: String,
-        testSourceEnv: [String: String]? = nil
+        testSourceEnv: [String: String]? = nil,
+        authReuseSeconds: TimeInterval = 3600
     ) {
         self.timeoutSeconds = timeoutSeconds
         self.authTimeoutSeconds = authTimeoutSeconds
+        self.authReuseSeconds = authReuseSeconds
         self.customExecutablePath = testExecutablePath
         self.allowTempExecutableForTesting = true
         self.testSourceEnv = testSourceEnv
@@ -159,6 +170,14 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         return snapshot
     }
 
+    /// Resolves `gate` with the snapshot when `stdout` already holds a clean quota answer (BL-028).
+    private static func offerEarlyAnswer(_ stdout: Data, authStatus: ClaudeAuthStatus, to gate: EarlyAnswerGate) {
+        guard !gate.isResolved,
+              let snapshot = try? parseUsageCommandOutput(stdout: stdout, stderr: Data(), exitCode: 0, authStatus: authStatus)
+        else { return }
+        gate.resolve(.answered(snapshot))
+    }
+
     private func finishRun(generation: UInt64) {
         runState.withLock { s in
             if s.generation == generation { s.inFlight = nil }
@@ -166,6 +185,10 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     }
 
     private func runOnce() async throws -> ProviderSnapshot {
+        // Never start while the previous claude process is still finishing (sequential, like `auth status` below).
+        if let previous = runState.withLock({ $0.tail }) {
+            await previous.value
+        }
         let resolved = try resolveExecutable()
         let environment = CLIEnvironment.whitelistedEnvironment(
             sourceEnv: testSourceEnv ?? ProcessInfo.processInfo.environment,
@@ -174,16 +197,46 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         // Fail closed to `/` rather than inheriting the caller's cwd (e.g. a project dir when `--probe` runs in a shell).
         let workingDirectory = Self.preparedWorkingDirectory() ?? "/"
 
-        let usage: ProcessResult
-        do {
-            usage = try await ProcessRunner.runOneShot(
+        // BL-028: with a recent plan lookup, use claude's complete answer as soon as it is printed. The process is not
+        // stopped: it exits on its own (or by its timeout) in the background, and the next run waits for it. Anything
+        // that is not a clean quota answer (errors, login, model call) still waits for the exit and takes the full path.
+        let reuseSeconds = authReuseSeconds
+        let recentAuth = runState.withLock { s -> ClaudeAuthStatus? in
+            guard let auth = s.lastAuth, let at = s.lastAuthAt,
+                  Date().timeIntervalSince(at) < reuseSeconds
+            else { return nil }
+            return auth
+        }
+        let gate = EarlyAnswerGate()
+        let observer: (@Sendable (Data) -> Void)?
+        if let recentAuth {
+            observer = { stdout in
+                Self.offerEarlyAnswer(stdout, authStatus: recentAuth, to: gate)
+            }
+        } else {
+            observer = nil
+        }
+        let usageRun = Task.detached(priority: .utility) { [timeoutSeconds] () throws -> ProcessResult in
+            defer { gate.resolve(.processEnded) }
+            return try await ProcessRunner.runOneShot(
                 executablePath: resolved.executablePath,
                 arguments: Self.usageArguments,
                 environment: environment,
                 timeoutSeconds: timeoutSeconds,
                 maxStdoutBytes: Self.maxUsageOutputBytes,
-                currentDirectoryPath: workingDirectory
+                currentDirectoryPath: workingDirectory,
+                stdoutObserver: observer
             )
+        }
+        if case let .answered(snapshot) = await gate.wait() {
+            let tail = Task.detached(priority: .utility) { _ = try? await usageRun.value }
+            runState.withLock { $0.tail = tail }
+            return snapshot
+        }
+
+        let usage: ProcessResult
+        do {
+            usage = try await usageRun.value
         } catch let err as ProcessRunnerError {
             throw ProviderError.from(err, provider: .claudeCode, cliNoun: "命令行")
         }
@@ -198,7 +251,12 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
                 environment: environment,
                 workingDirectory: workingDirectory
             )
-            if let auth { runState.withLock { $0.lastAuth = auth } }
+            if let auth {
+                runState.withLock { s in
+                    s.lastAuth = auth
+                    s.lastAuthAt = Date()
+                }
+            }
         } else {
             auth = runState.withLock { $0.lastAuth }
         }
@@ -683,5 +741,46 @@ private struct ClaudeCLIResultDTO: Decodable {
         case totalCostUsd = "total_cost_usd"
         case localCommand = "local_command"
         case credentialExpiresAt = "credential_expires_at"
+    }
+}
+
+/// Hands a run the first clean `/usage` answer read while claude is still running, or tells it the process ended
+/// without one (BL-028). Resolves once; later calls are ignored.
+private final class EarlyAnswerGate: Sendable {
+    enum Outcome: Sendable {
+        case answered(ProviderSnapshot)
+        case processEnded
+    }
+
+    private struct State: Sendable {
+        var outcome: Outcome?
+        var waiter: CheckedContinuation<Outcome, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isResolved: Bool {
+        state.withLock { $0.outcome != nil }
+    }
+
+    func resolve(_ outcome: Outcome) {
+        let waiter = state.withLock { s -> CheckedContinuation<Outcome, Never>? in
+            guard s.outcome == nil else { return nil }
+            s.outcome = outcome
+            defer { s.waiter = nil }
+            return s.waiter
+        }
+        waiter?.resume(returning: outcome)
+    }
+
+    func wait() async -> Outcome {
+        await withCheckedContinuation { continuation in
+            let ready = state.withLock { s -> Outcome? in
+                if let outcome = s.outcome { return outcome }
+                s.waiter = continuation
+                return nil
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
     }
 }

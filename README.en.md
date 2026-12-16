@@ -10,9 +10,9 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-overview-light.png">
-  <img src="docs/images/widget-overview-light.png" width="654" alt="ACC Usage Monitor screenshot: standard card, mini card and menu bar strip">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-snapshot-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-snapshot-light.png">
+  <img src="docs/images/widget-snapshot-light.png" width="682" alt="ACC Usage Monitor screenshot: standard card, mini card and menu bar strip">
 </picture>
 </p>
 
@@ -102,7 +102,7 @@ It exits with `0` when every enabled source works, and `1` with redacted diagnos
   - Codex: `codex app-server --stdio`, calling only the rate-limit read.
   - Claude Code: `claude -p "/usage"` (a local command that costs no tokens; if a Claude Code version ever hands it to the model instead, the app pauses automatic queries as soon as it notices, so at most one query is spent) and `claude auth status --json` (only the sign-in state and plan are parsed; e-mail and other fields are neither parsed nor stored).
   - Antigravity: `agy usage --json`.
-- Those CLIs contact their own official servers as they normally do. The app doesn't change that, except that it turns off Claude Code's error reporting and auto-update for its own queries.
+- Those CLIs contact their own official servers as they normally do. The app doesn't change that, except that it turns off Claude Code's error reporting and auto-update, and Antigravity's auto-update, for its own queries.
 - **No credentials are read**, the Keychain is never touched, and you never enter accounts, cookies or keys. This holds since v1.3.0; earlier versions read Claude's credentials directly (see the [CHANGELOG](CHANGELOG.md)).
 - The CLIs get only an allow-listed set of environment variables (such as `HOME`, `PATH` and proxy settings). Other variables in your shell, such as API keys, are not passed on.
 - Local data, none of it account information:

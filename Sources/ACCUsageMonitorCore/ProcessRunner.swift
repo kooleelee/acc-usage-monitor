@@ -307,6 +307,8 @@ public enum ProcessRunner {
     }
 
     /// Runs a one-shot CLI command with bounded stdout/stderr capture, timeout, and Swift Task cancellation.
+    /// `stdoutObserver` sees everything read from stdout so far each time a chunk ending a line arrives, while the
+    /// child keeps running: a caller can use a complete answer before the process exits on its own (BL-028).
     public static func runOneShot(
         executablePath: String,
         arguments: [String],
@@ -314,7 +316,8 @@ public enum ProcessRunner {
         timeoutSeconds: TimeInterval,
         maxStdoutBytes: Int = defaultMaxStdoutBytes,
         maxStderrBytes: Int = defaultMaxStderrBytes,
-        currentDirectoryPath: String? = nil
+        currentDirectoryPath: String? = nil,
+        stdoutObserver: (@Sendable (Data) -> Void)? = nil
     ) async throws -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
@@ -340,7 +343,8 @@ public enum ProcessRunner {
                 terminationGuard: terminationGuard,
                 timeoutSeconds: timeoutSeconds,
                 maxStdoutBytes: maxStdoutBytes,
-                maxStderrBytes: maxStderrBytes
+                maxStderrBytes: maxStderrBytes,
+                stdoutObserver: stdoutObserver
             )
         }
     }
@@ -352,7 +356,8 @@ public enum ProcessRunner {
         terminationGuard: ProcessTerminationGuard,
         timeoutSeconds: TimeInterval,
         maxStdoutBytes: Int,
-        maxStderrBytes: Int
+        maxStderrBytes: Int,
+        stdoutObserver: (@Sendable (Data) -> Void)?
     ) throws -> ProcessResult {
         // Check pre-start cancellation before launching child process (R2-03).
         if terminationGuard.stopReason == .cancelled {
@@ -444,6 +449,9 @@ public enum ProcessRunner {
                     if stdoutBuffer.append(readBuf[0..<n]) {
                         terminationGuard.abort(reason: .outputLimitExceeded)
                         break
+                    }
+                    if let stdoutObserver, readBuf[n - 1] == UInt8(ascii: "\n") {
+                        stdoutObserver(stdoutBuffer.snapshot().data)
                     }
                 } else if n == 0 || (n < 0 && errno != EINTR) {
                     stdoutFD = -1

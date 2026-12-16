@@ -5,6 +5,9 @@ public struct AntigravityProvider: UsageProvider, Sendable {
     public let timeoutSeconds: TimeInterval
     public let customExecutablePath: String?
     let allowTempExecutableForTesting: Bool
+    /// Background runs never self-update, like Claude's `quietEnvironment`. Without it every `agy usage` spawns a
+    /// background update process (verified on a non-Homebrew copy); Homebrew's own `agy` wrapper sets the same value.
+    static let quietEnvironment = ["AGY_CLI_DISABLE_AUTO_UPDATE": "true"]
 
     public init(
         timeoutSeconds: TimeInterval = 40,
@@ -42,7 +45,8 @@ public struct AntigravityProvider: UsageProvider, Sendable {
             result = try await ProcessRunner.runOneShot(
                 executablePath: resolved.executablePath,
                 arguments: ["usage", "--json"],
-                environment: CLIEnvironment.whitelistedEnvironment(extraSafePathDirs: resolved.extraSafePathDirs),
+                environment: CLIEnvironment.whitelistedEnvironment(extraSafePathDirs: resolved.extraSafePathDirs)
+                    .merging(Self.quietEnvironment) { _, quiet in quiet },
                 timeoutSeconds: timeoutSeconds,
                 currentDirectoryPath: ProcessRunner.neutralWorkingDirectory
             )

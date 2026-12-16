@@ -8,9 +8,9 @@
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-overview-light.png">
-  <img src="docs/images/widget-overview-light.png" width="654" alt="ACC 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/widget-snapshot-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/widget-snapshot-light.png">
+  <img src="docs/images/widget-snapshot-light.png" width="682" alt="ACC 用量监测桌面小组件截图：标准卡片、极简卡片与菜单栏额度横条">
 </picture>
 </p>
 
@@ -83,7 +83,7 @@ open dist/ACC用量监测.app
   - Codex：`codex app-server --stdio`（只调用读取额度的接口）
   - Claude Code：`claude -p "/usage"`（本地命令，不消耗 token；如果某个 Claude Code 版本改成交给模型回答，应用会在发现后立即暂停自动查询，此时最多消耗一次）与 `claude auth status --json`（只解析登录状态和套餐，邮箱等字段不解析、不记录）
   - Antigravity：`agy usage --json`
-- 这些命令行工具会像平时一样连接各自的官方服务器；本应用不改变它们的联网行为，只在查询时关闭 Claude Code 的错误报告与自动更新。
+- 这些命令行工具会像平时一样连接各自的官方服务器；本应用不改变它们的联网行为，只在查询时关闭 Claude Code 的错误报告与自动更新，以及 Antigravity 的自动更新。
 - **不读取任何登录凭证**，不访问钥匙串，不需要填写账号、Cookie 或密钥（自 v1.3.0 起；更早的版本曾直接读取 Claude 凭证，详见 [CHANGELOG](CHANGELOG.md)）。
 - 运行命令行时只传递白名单内的环境变量（如 `HOME`、`PATH`、代理设置），不会把你终端里的其他变量（例如各类 API 密钥）传过去。
 - 本地只保存这些内容，都不含账号信息：额度缓存与单实例锁文件（`~/Library/Application Support/` 下本应用的目录，仅当前用户可读写）、界面设置（服务开关、刷新频率、窗口层级与位置，存在系统偏好设置里），以及查询 Claude 时使用的一个空的私有临时目录。

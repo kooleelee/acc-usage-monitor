@@ -45,6 +45,7 @@
 | `Sources/ACCUsageMonitorCore/QuotaPresentation.swift` | 五档颜色 `QuotaTier`、格子样式（档位 / 旧数据）、卡片样式与菜单栏横条数据（`BL-019`，有单测） |
 | `Sources/ACCUsageMonitor/ProbeCommand.swift` | 命令行 `--probe` 自检入口（遵循已启用服务配置并输出脱敏诊断） |
 | `Sources/ACCUsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
+| `scripts/render_screenshots.sh` | 重新生成说明书截图 `docs/images/widget-snapshot-{light,dark}.png`：用应用自己的视图代码 + 演示数据在屏幕外渲染深浅两张（`BL-028`）；改动卡片、极简卡片或菜单栏横条外观后运行一次并肉眼核对 |
 | `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用；先画 `.iconset` 再交给系统 `iconutil` 封装。改图标后用 `--png docs/images/app-icon.png 256` 同步说明书顶部图标） |
 | `Tests/ACCUsageMonitorCoreTests/` | Swift Testing 单元测试：`ACCUsageMonitorCoreTests.swift`（示例回归，含真实子进程、脱敏与历次审计回归）+ 三个属性测试文件（见 `docs/PROPERTY_TESTS.md`）；测试数量以 `build_app.sh` 输出为准 |
 
@@ -64,7 +65,7 @@
 
 ### 本机环境实情与性能基线（防后续误修）
 - **目录权限兼容**：本机 `/opt/homebrew/bin` 为 `0775`（`admin` 组 gid=80，承载 `codex` 与 `agy` Homebrew Caskroom 软链）。路径安全校验不能强制要求 `0700` 或拒绝 `gid == 80`（wheel/admin），否则会误杀 Homebrew 装的命令行。
-- **性能参照（`BL-020` 实测）**：一次刷新约 5.7–7.4 秒，瓶颈在三家命令行本身（`agy` 约 5.5 秒、`claude` 约 2.5 秒）；空闲 2 分钟约 80 ms CPU、内存约 24 MB；零 `acceptsMouseMovedEvents`、零 `GeometryReader`。改动后若明显变差再排查。
+- **性能参照（`BL-020` 实测，`BL-028` 复测）**：一次刷新约 7–9 秒，瓶颈在三家命令行本身（`agy` 7–9 秒、偶发 17–24 秒；`codex` 1.5–2.5 秒；`claude` 应用内 2.5–5 秒出完整答案（终端里 0.5–0.8 秒，差距原因未查明）、之后约 1 秒才退出，`BL-028` 起一小时内读过套餐就不再等它退出）。`--probe` 每行带耗时，可直接对比；**不要**给 Claude 设 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` / `DISABLE_TELEMETRY` 提速，那会让 `/usage` 只读本地旧快照（有回归断言）；空闲 2 分钟约 80 ms CPU、内存约 24 MB；零 `acceptsMouseMovedEvents`、零 `GeometryReader`。改动后若明显变差再排查。
 - **`v1.3.2` 起时钟节奏变化（有意为之，非回退）**：`BL-016` 让小组件显示相对更新时间（`BL-019` 去掉底栏后改在悬停时显示于「每周」标题右侧），只要小组件可见或菜单栏显示额度（后者 `BL-024` 起，菜单栏倒计时与悬停说明随时钟更新）且有数据，`clockTimer` 就按数据新旧保持 60s（1 小时内）/ 600s 唤醒；仅在无数据或无服务启用时为 0 次唤醒。另有一个一次性重置补刷新定时器（`F-08`），只在自动刷新活跃时存在。
 
 - **`v1.5.0` 复盘教训（防同类回归）**：

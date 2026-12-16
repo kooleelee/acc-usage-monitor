@@ -2446,7 +2446,9 @@ struct ClaudeCLIUsageTests {
             timeoutSeconds: 5,
             authTimeoutSeconds: 5,
             testExecutablePath: script.path,
-            testSourceEnv: injectedEnv
+            testSourceEnv: injectedEnv,
+            // Every run takes the full path here (wait for exit, then the plan lookup); the early answer has its own test.
+            authReuseSeconds: 0
         )
 
         // 1. Two concurrent callers share one run; flags, env and working directory are isolated.
@@ -2514,6 +2516,73 @@ struct ClaudeCLIUsageTests {
         } catch let err as ProviderError {
             #expect(err.kind == .cliNotFound)
         }
+    }
+
+    @Test("BL-028: with a recent plan lookup, a run returns as soon as claude prints a clean answer; the process is never stopped early, the next run waits for it, and anything else still waits for the exit")
+    func earlyAnswer() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("um-bl028-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("calls.log")
+        let mode = dir.appendingPathComponent("mode")
+        try "ok".write(to: mode, atomically: true, encoding: .utf8)
+        let script = dir.appendingPathComponent("claude")
+        // Like the real CLI: the full answer first, then about 1.5 s more before exiting.
+        try """
+        #!/bin/sh
+        LOG='\(log.path)'
+        if [ "$1" = "auth" ]; then
+          echo "auth" >> "$LOG"
+          echo '{"loggedIn":true,"subscriptionType":"max","planTier":"max"}'
+          exit 0
+        fi
+        echo "start" >> "$LOG"
+        if [ "$(cat '\(mode.path)')" = "empty" ]; then
+          echo '{"type":"result","is_error":false,"num_turns":0,"total_cost_usd":0,"local_command":"usage","result":"Unable to fetch usage right now"}'
+        else
+          echo '{"type":"result","is_error":false,"num_turns":0,"total_cost_usd":0,"local_command":"usage","result":"Current session: 30% used · resets Dec 7 at 10:30pm (America/Los_Angeles)"}'
+        fi
+        sleep 1.5
+        echo "end" >> "$LOG"
+        """.write(to: script, atomically: true, encoding: .utf8)
+        _ = chmod(script.path, 0o755)
+        func events() -> [String] {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+        let provider = ClaudeCodeProvider(timeoutSeconds: 10, authTimeoutSeconds: 5, testExecutablePath: script.path)
+        let clock = ContinuousClock()
+
+        // 1. No plan lookup yet: the first run waits for the exit, then reads the plan.
+        var start = clock.now
+        let first = try await provider.fetch()
+        #expect(clock.now - start >= .milliseconds(1400))
+        #expect(first.badges.map(\.text).isEmpty == false)
+        #expect(events() == ["start", "end", "auth"])
+
+        // 2. Recent plan lookup: the answer comes back before claude exits, with the plan badge reused.
+        start = clock.now
+        let second = try await provider.fetch()
+        #expect(clock.now - start < .milliseconds(1000))
+        #expect(second.groups.first?.windows.first?.remainingPercent == 70)
+        #expect(second.badges.map(\.text) == first.badges.map(\.text))
+        #expect(events() == ["start", "end", "auth", "start"])
+
+        // 3. The next run starts only after that claude process has exited on its own (never stopped early).
+        _ = try await provider.fetch()
+        #expect(events() == ["start", "end", "auth", "start", "end", "start"])
+
+        // 4. An answer without quota lines is not taken early: the run waits for the exit and classifies it as before.
+        try "empty".write(to: mode, atomically: true, encoding: .utf8)
+        start = clock.now
+        do {
+            _ = try await provider.fetch()
+            Issue.record("Expected a network failure")
+        } catch let err as ProviderError {
+            #expect(err.kind == .networkFailure)
+        }
+        #expect(clock.now - start >= .milliseconds(1400))
+        #expect(events() == ["start", "end", "auth", "start", "end", "start", "end", "start", "end", "auth"])
     }
 }
 
@@ -3124,22 +3193,25 @@ struct FullAuditFixTests {
         #expect(pinHits == 1)
     }
 
-    @Test("SEC-4: Codex and Antigravity CLIs run in / instead of inheriting the caller's working directory")
+    @Test("SEC-4: Codex and Antigravity CLIs run in / instead of inheriting the caller's working directory; agy never self-updates in the background (BL-028)")
     func cliWorkingDirectoryIsNeutral() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("um-cwd-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let agyCwd = dir.appendingPathComponent("agy-cwd")
+        let agyUpdate = dir.appendingPathComponent("agy-update")
         let agy = dir.appendingPathComponent("agy.sh")
         try """
         #!/bin/sh
         pwd -P > '\(agyCwd.path)'
+        printf '%s' "$AGY_CLI_DISABLE_AUTO_UPDATE" > '\(agyUpdate.path)'
         echo '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"b1","window":"5h","remaining_fraction":0.5}]}]}}}'
         """.write(to: agy, atomically: true, encoding: .utf8)
         _ = chmod(agy.path, 0o755)
         _ = try await AntigravityProvider(timeoutSeconds: 5, testExecutablePath: agy.path).fetch()
         #expect(try String(contentsOf: agyCwd, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "/")
+        #expect(try String(contentsOf: agyUpdate, encoding: .utf8) == "true")
 
         let codexCwd = dir.appendingPathComponent("codex-cwd")
         let codex = dir.appendingPathComponent("codex.sh")

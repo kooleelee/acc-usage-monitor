@@ -16,14 +16,18 @@ enum ProbeCommand {
             )
             let activeProviders = allProviders.filter { enabledIDs.contains($0.id) }
 
-            var results: [(ProviderID, Result<ProviderSnapshot, Error>)] = []
-            await withTaskGroup(of: (ProviderID, Result<ProviderSnapshot, Error>).self) { group in
+            // Each provider's own wall time, so a slowdown shows up in acceptance runs (BL-028).
+            var results: [(ProviderID, Result<ProviderSnapshot, Error>, Duration)] = []
+            await withTaskGroup(of: (ProviderID, Result<ProviderSnapshot, Error>, Duration).self) { group in
                 for provider in activeProviders {
                     group.addTask {
+                        let clock = ContinuousClock()
+                        let start = clock.now
                         do {
-                            return (provider.id, .success(try await provider.fetch()))
+                            let snapshot = try await provider.fetch()
+                            return (provider.id, .success(snapshot), clock.now - start)
                         } catch {
-                            return (provider.id, .failure(error))
+                            return (provider.id, .failure(error), clock.now - start)
                         }
                     }
                 }
@@ -47,11 +51,12 @@ enum ProbeCommand {
                     continue
                 }
                 guard let match = results.first(where: { $0.0 == provider.id }) else { continue }
+                let elapsed = formatElapsed(match.2)
                 switch match.1 {
                 case let .success(snap):
                     let badgeStr = snap.badges.map(\.text).joined(separator: " ")
                     let suffix = badgeStr.isEmpty ? "" : " (\(Sanitizer.sanitizeText(badgeStr, maxLength: 64)))"
-                    print("[\(provider.id.displayName) OK]\(suffix)")
+                    print("[\(provider.id.displayName) OK]\(suffix) 耗时 \(elapsed)")
                     for group in snap.groups {
                         let cleanGroup = Sanitizer.sanitizeText(group.title, maxLength: 64)
                         for w in group.windows {
@@ -67,9 +72,9 @@ enum ProbeCommand {
                        let detail = providerErr.diagnosticDetail,
                        !detail.isEmpty
                     {
-                        print("[\(provider.id.displayName) ERR] \(cleanErr) | \(detail)")
+                        print("[\(provider.id.displayName) ERR] 耗时 \(elapsed) \(cleanErr) | \(detail)")
                     } else {
-                        print("[\(provider.id.displayName) ERR] \(cleanErr)")
+                        print("[\(provider.id.displayName) ERR] 耗时 \(elapsed) \(cleanErr)")
                     }
                 }
             }
@@ -80,6 +85,11 @@ enum ProbeCommand {
 
         semaphore.wait()
         exit(exitCodeBox.get())
+    }
+
+    private static func formatElapsed(_ duration: Duration) -> String {
+        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        return String(format: "%.1f 秒", seconds)
     }
 }
 
