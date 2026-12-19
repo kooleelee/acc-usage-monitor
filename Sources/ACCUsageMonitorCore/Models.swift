@@ -432,13 +432,10 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
         }
     }
 
-    public static func classifyFailure(
-        provider: ProviderID,
-        rawDetail: String,
-        exitCode: Int32? = nil
-    ) -> ProviderError {
+    /// Single source of truth for classifying raw CLI errors, shared with multi-line log extractors such as
+    /// `AntigravityProvider.extractMeaningfulErrorDetail` so extraction and classification stay in sync (BL-031 P2-03).
+    static func failureKind(for rawDetail: String) -> ProviderErrorKind {
         let lower = rawDetail.lowercased()
-        let loginHint = provider.loginHint
 
         let hasHTTP401: Bool = {
             guard let regex = http401Regex else { return false }
@@ -464,12 +461,7 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             || lower.contains("account authentication required")
             || lower.contains("chatgpt authentication required")
         {
-            return ProviderError(
-                provider: provider,
-                kind: .authRequired,
-                userMessage: "\(provider.displayName) 未登录或会话已过期，请在终端运行 \(loginHint) 重新登录",
-                diagnosticDetail: rawDetail
-            )
+            return .authRequired
         }
 
         if lower.contains("timed out")
@@ -478,12 +470,7 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             || lower.contains("deadline exceeded")
             || lower.contains("request timeout")
         {
-            return ProviderError(
-                provider: provider,
-                kind: .timeout,
-                userMessage: "\(provider.displayName) 请求超时，请检查网络后重试",
-                diagnosticDetail: rawDetail
-            )
+            return .timeout
         }
 
         if lower.contains("could not resolve host")
@@ -506,23 +493,51 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
             || lower.contains("503 service unavailable")
             || lower.contains("504 gateway timeout")
         {
+            return .networkFailure
+        }
+
+        return .processFailed
+    }
+
+    public static func classifyFailure(
+        provider: ProviderID,
+        rawDetail: String,
+        exitCode: Int32? = nil
+    ) -> ProviderError {
+        let loginHint = provider.loginHint
+        switch failureKind(for: rawDetail) {
+        case .authRequired:
+            return ProviderError(
+                provider: provider,
+                kind: .authRequired,
+                userMessage: "\(provider.displayName) 未登录或会话已过期，请在终端运行 \(loginHint) 重新登录",
+                diagnosticDetail: rawDetail
+            )
+        case .timeout:
+            return ProviderError(
+                provider: provider,
+                kind: .timeout,
+                userMessage: "\(provider.displayName) 请求超时，请检查网络后重试",
+                diagnosticDetail: rawDetail
+            )
+        case .networkFailure:
             return ProviderError(
                 provider: provider,
                 kind: .networkFailure,
                 userMessage: "\(provider.displayName) 网络连接失败，请检查网络或代理后重试",
                 diagnosticDetail: rawDetail
             )
+        default:
+            // No service name (the menu adds "Codex：" itself; a lowercase "codex" here showed it twice) and no
+            // "请点击重试": the menu row is not clickable, and the widget adds its own retry hint (BL-029).
+            let codeSuffix = exitCode.map { "（退出码 \($0)）" } ?? ""
+            return ProviderError(
+                provider: provider,
+                kind: .processFailed,
+                userMessage: "命令行执行失败\(codeSuffix)",
+                diagnosticDetail: rawDetail
+            )
         }
-
-        // No service name (the menu adds "Codex：" itself; a lowercase "codex" here showed it twice) and no
-        // "请点击重试": the menu row is not clickable, and the widget adds its own retry hint (BL-029).
-        let codeSuffix = exitCode.map { "（退出码 \($0)）" } ?? ""
-        return ProviderError(
-            provider: provider,
-            kind: .processFailed,
-            userMessage: "命令行执行失败\(codeSuffix)",
-            diagnosticDetail: rawDetail
-        )
     }
 }
 

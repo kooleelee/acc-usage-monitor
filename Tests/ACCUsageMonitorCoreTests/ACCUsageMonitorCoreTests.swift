@@ -3872,3 +3872,479 @@ struct WordingPolishTests {
         }
     }
 }
+
+// MARK: - BL-031 External Review Regressions (P1-01 … P2-03)
+
+private final class ScriptedProvider: UsageProvider, @unchecked Sendable {
+    let id: ProviderID
+    private let lock = NSLock()
+    private var responses: [Result<ProviderSnapshot, Error>]
+    private var calls = 0
+
+    init(id: ProviderID, responses: [Result<ProviderSnapshot, Error>]) {
+        self.id = id
+        self.responses = responses
+    }
+
+    var fetchCount: Int { lock.withLock { calls } }
+
+    func enqueue(_ response: Result<ProviderSnapshot, Error>) {
+        lock.withLock { responses.append(response) }
+    }
+
+    func fetch() async throws -> ProviderSnapshot {
+        let next: Result<ProviderSnapshot, Error> = lock.withLock {
+            calls += 1
+            if responses.count > 1 {
+                return responses.removeFirst()
+            }
+            return responses.first ?? .failure(
+                ProviderError(provider: id, kind: .networkFailure, userMessage: "网络连接失败")
+            )
+        }
+        return try next.get()
+    }
+}
+
+@Suite("BL-031 external review regressions")
+struct ExternalReviewRegressionTests {
+    private static func makeSnapshot(
+        id: ProviderID,
+        remainingFraction: Double,
+        resetState: QuotaResetState,
+        fetchedAt: Date
+    ) -> ProviderSnapshot {
+        ProviderSnapshot(
+            providerID: id,
+            groups: [QuotaGroup(id: "g", title: "主额度", windows: [
+                QuotaWindow(
+                    id: "w-5h",
+                    label: "5小时额度",
+                    shortLabel: "5小时",
+                    remainingFraction: remainingFraction,
+                    resetState: resetState,
+                    windowMinutes: 300
+                )
+            ])],
+            fetchedAt: fetchedAt
+        )
+    }
+
+    @Test("BL-031 P1-01: cancelling a queued Claude fetch while the previous process finishes never spawns a new process and preserves token renewal")
+    func claudeDisabledWhileWaitingForTailDoesNotSpawnNewProcess() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("um-bl031-p101-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("calls.log")
+        let script = dir.appendingPathComponent("claude")
+        try """
+        #!/bin/sh
+        LOG='\(log.path)'
+        if [ "$1" = "auth" ]; then
+          echo "auth" >> "$LOG"
+          echo '{"loggedIn":true,"subscriptionType":"max","planTier":"max"}'
+          exit 0
+        fi
+        echo "start" >> "$LOG"
+        echo '{"type":"result","is_error":false,"num_turns":0,"total_cost_usd":0,"local_command":"usage","result":"Current session: 30% used · resets Dec 7 at 10:30pm (America/Los_Angeles)"}'
+        sleep 1.2
+        echo "end" >> "$LOG"
+        """.write(to: script, atomically: true, encoding: .utf8)
+        _ = chmod(script.path, 0o755)
+        func events() -> [String] {
+            ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+
+        let provider = ClaudeCodeProvider(timeoutSeconds: 10, authTimeoutSeconds: 5, testExecutablePath: script.path)
+
+        // 1. Prime recent auth cache so subsequent runs use early answer and leave a finishing tail process.
+        _ = try await provider.fetch()
+        #expect(events() == ["start", "end", "auth"])
+
+        // 2. Second fetch returns early while its claude process is still running for ~1.2 s.
+        let second = try await provider.fetch()
+        #expect(second.groups.first?.windows.first?.remainingPercent == 70)
+        #expect(events() == ["start", "end", "auth", "start"])
+
+        // 3. Queue a third fetch (waits on tail), then cancel it (simulating disabling Claude).
+        let queued = Task { () -> ProviderError? in
+            do {
+                _ = try await provider.fetch()
+                return nil
+            } catch let err as ProviderError {
+                return err
+            } catch {
+                return nil
+            }
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        queued.cancel()
+
+        let cancelledErr = await queued.value
+        #expect(cancelledErr?.kind == .cancelled)
+
+        // Wait past the previous process's natural exit: it finishes cleanly, and NO third process was spawned.
+        for _ in 0..<40 where events().count < 5 {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(events() == ["start", "end", "auth", "start", "end"])
+
+        // 4. Re-enabling later still works cleanly (inFlight was not left poisoned).
+        let fourth = try await provider.fetch()
+        #expect(fourth.groups.first?.windows.first?.remainingPercent == 70)
+        #expect(events() == ["start", "end", "auth", "start", "end", "start"])
+    }
+
+    @Test("BL-031 P1-02: disabling and re-enabling a failed provider preserves stale-error state until a fresh fetch succeeds")
+    @MainActor
+    func reenabledFailedProviderRetainsErrorUntilSuccess() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("um-bl031-p102-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let testDefaults = TestDefaults()
+        defer { testDefaults.remove() }
+        let prefs = AppPreferences(defaults: testDefaults.defaults)
+        prefs.enabledProviders = [.codex]
+        prefs.refreshIntervalMinutes = 30
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let snap1 = Self.makeSnapshot(id: .codex, remainingFraction: 0.6, resetState: .scheduled(clock.date.addingTimeInterval(3600)), fetchedAt: clock.date)
+        let netErr = ProviderError(provider: .codex, kind: .networkFailure, userMessage: "Codex 网络连接失败")
+        let snap2 = Self.makeSnapshot(id: .codex, remainingFraction: 0.55, resetState: .scheduled(clock.date.addingTimeInterval(3600)), fetchedAt: clock.date.addingTimeInterval(60))
+
+        let codex = ScriptedProvider(id: .codex, responses: [.success(snap1), .failure(netErr), .success(snap2)])
+        let store = UsageStore(
+            providers: [codex],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir),
+            clock: { clock.date },
+            autoStartTimers: false
+        )
+        defer { store.shutdown() }
+
+        // 1. Initial fetch succeeds, then a second refresh fails -> stale error state.
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.state(for: .codex).status == .ready)
+        #expect(store.hasAnyError == false)
+
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.state(for: .codex).snapshot != nil)
+        #expect(store.state(for: .codex).status.error?.kind == .networkFailure)
+        #expect(store.hasAnyError == true)
+
+        // 2. Hide UI, disable provider, then re-enable with refreshIfEnabled: false (UI hidden).
+        store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
+        store.setProviderEnabled(.codex, enabled: false)
+        #expect(store.state(for: .codex).status.error == nil)
+        #expect(store.hasAnyError == false)
+
+        store.setProviderEnabled(.codex, enabled: true, refreshIfEnabled: false)
+        #expect(store.state(for: .codex).status.error?.kind == .networkFailure)
+        #expect(store.hasAnyError == true)
+        #expect(codex.fetchCount == 2)
+
+        // Same via setAllProvidersEnabled(false) -> setAllProvidersEnabled(true, refreshNewlyEnabled: false).
+        store.setAllProvidersEnabled(false)
+        #expect(store.state(for: .codex).status.error == nil)
+        store.setAllProvidersEnabled(true, refreshNewlyEnabled: false)
+        #expect(store.state(for: .codex).status.error?.kind == .networkFailure)
+        #expect(store.hasAnyError == true)
+
+        // 3. Re-show UI well inside the 30-minute refresh interval: hasAnyError triggers immediate refresh.
+        clock.date = clock.date.addingTimeInterval(60)
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(codex.fetchCount == 3)
+        #expect(store.state(for: .codex).status == .ready)
+        #expect(store.hasAnyError == false)
+
+        // 4. After a fresh success, disable/re-enable stays clean (.ready).
+        store.setProviderEnabled(.codex, enabled: false)
+        store.setProviderEnabled(.codex, enabled: true, refreshIfEnabled: false)
+        #expect(store.state(for: .codex).status == .ready)
+        #expect(store.hasAnyError == false)
+    }
+
+    @Test("BL-031 P1-03: a normal refresh during the post-reset settle window that still returns the expired window preserves the reset refresh, while rolled-over or post-settle refreshes cancel it")
+    @MainActor
+    func resetRefreshPreservedDuringSettleWindowAndCancelledOnRollover() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("um-bl031-p103-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let testDefaults = TestDefaults()
+        defer { testDefaults.remove() }
+        let prefs = AppPreferences(defaults: testDefaults.defaults)
+        prefs.enabledProviders = [.codex]
+        prefs.refreshIntervalMinutes = 30
+
+        let resetAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = MutableClock(resetAt.addingTimeInterval(-10)) // 11:59:50
+        let staleZero = { (at: Date) in
+            Self.makeSnapshot(id: .codex, remainingFraction: 0.0, resetState: .scheduled(resetAt), fetchedAt: at)
+        }
+        let freshFull = { (at: Date) in
+            Self.makeSnapshot(id: .codex, remainingFraction: 1.0, resetState: .untouched, fetchedAt: at)
+        }
+
+        // Case 1 & 2: refresh at reset - 2s and reset + 5s both return stale 0% -> reset refresh stays scheduled, then recovers.
+        let codex = ScriptedProvider(id: .codex, responses: [
+            .success(staleZero(resetAt.addingTimeInterval(-10))), // 11:59:50 initial
+            .success(staleZero(resetAt.addingTimeInterval(-2))),  // 11:59:58 pre-reset refresh
+            .success(staleZero(resetAt.addingTimeInterval(5))),   // 12:00:05 settle-window refresh returning old window
+            .success(freshFull(resetAt.addingTimeInterval(35))),  // 12:00:35 reset refresh returning rolled-over quota
+        ])
+        let store = UsageStore(
+            providers: [codex],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir),
+            clock: { clock.date },
+            autoStartTimers: false
+        )
+        defer { store.shutdown() }
+
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        store.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+        let originalFireDate = try #require(store.scheduledResetRefreshDate)
+
+        // Reset - 2s: stale response keeps timer.
+        clock.date = resetAt.addingTimeInterval(-2)
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.scheduledResetRefreshDate == originalFireDate)
+
+        // Reset + 5s: stale response STILL keeps the scheduled reset refresh timer intact (the P1-03 bug).
+        clock.date = resetAt.addingTimeInterval(5)
+        store.refreshAll(force: true)
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.providersDueForResetRefresh(at: clock.date) == [.codex])
+        #expect(store.scheduledResetRefreshDate == originalFireDate)
+
+        // Reset + 35s: reset refresh fires once and picks up the rolled-over 100% quota.
+        clock.date = resetAt.addingTimeInterval(35)
+        store.fireResetRefresh()
+        for _ in 0..<50 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(codex.fetchCount == 4)
+        #expect(store.state(for: .codex).snapshot?.groups.first?.windows.first?.remainingPercent == 100)
+        #expect(store.providersDueForResetRefresh(at: clock.date).isEmpty)
+        #expect(store.scheduledResetRefreshDate == nil)
+
+        // Extra fire does not duplicate requests.
+        store.fireResetRefresh()
+        for _ in 0..<20 where store.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(codex.fetchCount == 4)
+
+        // Case 3: refresh at reset + 5s that already returns rolled-over 100% cancels the pending reset timer.
+        let clock2 = MutableClock(resetAt.addingTimeInterval(-10))
+        let codex2 = ScriptedProvider(id: .codex, responses: [
+            .success(staleZero(resetAt.addingTimeInterval(-10))),
+            .success(freshFull(resetAt.addingTimeInterval(5))),
+        ])
+        let store2 = UsageStore(
+            providers: [codex2],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir.appendingPathComponent("c3", isDirectory: true)),
+            clock: { clock2.date },
+            autoStartTimers: false
+        )
+        defer { store2.shutdown() }
+        store2.refreshAll(force: true)
+        for _ in 0..<50 where store2.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        store2.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+        #expect(store2.scheduledResetRefreshDate != nil)
+
+        clock2.date = resetAt.addingTimeInterval(5)
+        store2.refreshAll(force: true)
+        for _ in 0..<50 where store2.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store2.providersDueForResetRefresh(at: clock2.date).isEmpty)
+        #expect(store2.scheduledResetRefreshDate == nil)
+
+        // Case 4: a normal refresh AFTER the 20 s settle window consumes the reset refresh (no duplicate query).
+        let clock3 = MutableClock(resetAt.addingTimeInterval(-10))
+        let codex3 = ScriptedProvider(id: .codex, responses: [
+            .success(staleZero(resetAt.addingTimeInterval(-10))),
+            .success(staleZero(resetAt.addingTimeInterval(25))),
+        ])
+        let store3 = UsageStore(
+            providers: [codex3],
+            preferences: prefs,
+            cacheStore: UsageCacheStore(directory: dir.appendingPathComponent("c4", isDirectory: true)),
+            clock: { clock3.date },
+            autoStartTimers: false
+        )
+        defer { store3.shutdown() }
+        store3.refreshAll(force: true)
+        for _ in 0..<50 where store3.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        store3.updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
+        #expect(store3.scheduledResetRefreshDate != nil)
+
+        clock3.date = resetAt.addingTimeInterval(25)
+        store3.refreshAll(force: true)
+        for _ in 0..<50 where store3.isAnyRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store3.providersDueForResetRefresh(at: clock3.date).isEmpty)
+        #expect(store3.scheduledResetRefreshDate == nil)
+    }
+
+    @Test("BL-031 P1-04: before first-launch migration completes, probe reads legacy enabledProviders read-only without mutating defaults")
+    func probeReadsLegacyEnabledProvidersReadOnlyBeforeMigration() {
+        let allFallback: () -> Set<ProviderID> = { Set(ProviderID.allCases) }
+
+        // 1. Legacy all-disabled -> 0 providers, defaults remain untouched and unmigrated.
+        let testAllOff = TestDefaults()
+        defer { testAllOff.remove() }
+        let allOff = AppPreferences.loadPersistedEnabledProviders(
+            defaults: testAllOff.defaults,
+            legacyValues: ["usageMonitor.enabledProviders": [String]()],
+            fallback: allFallback
+        )
+        #expect(allOff.isEmpty)
+        #expect(testAllOff.defaults.object(forKey: AppPreferences.Keys.enabledProviders) == nil)
+        #expect(!testAllOff.defaults.bool(forKey: AppPreferences.Keys.legacyPreferencesMigrated))
+
+        // 2. Legacy Codex-only -> [.codex], defaults remain untouched.
+        let testCodexOnly = TestDefaults()
+        defer { testCodexOnly.remove() }
+        let codexOnly = AppPreferences.loadPersistedEnabledProviders(
+            defaults: testCodexOnly.defaults,
+            legacyValues: ["usageMonitor.enabledProviders": ["codex"]],
+            fallback: allFallback
+        )
+        #expect(codexOnly == [.codex])
+        #expect(testCodexOnly.defaults.object(forKey: AppPreferences.Keys.enabledProviders) == nil)
+        #expect(!testCodexOnly.defaults.bool(forKey: AppPreferences.Keys.legacyPreferencesMigrated))
+
+        // 3. Once migration is marked done, legacy values are ignored and fallback applies when new key is absent.
+        let testMigrated = TestDefaults()
+        defer { testMigrated.remove() }
+        testMigrated.defaults.set(true, forKey: AppPreferences.Keys.legacyPreferencesMigrated)
+        let afterMigration = AppPreferences.loadPersistedEnabledProviders(
+            defaults: testMigrated.defaults,
+            legacyValues: ["usageMonitor.enabledProviders": ["codex"]],
+            fallback: allFallback
+        )
+        #expect(afterMigration == Set(ProviderID.allCases))
+
+        // 4. Explicit new key always wins over legacy values even if migration flag is false.
+        let testNewKey = TestDefaults()
+        defer { testNewKey.remove() }
+        testNewKey.defaults.set(["claudeCode"], forKey: AppPreferences.Keys.enabledProviders)
+        let withNewKey = AppPreferences.loadPersistedEnabledProviders(
+            defaults: testNewKey.defaults,
+            legacyValues: ["usageMonitor.enabledProviders": ["codex"]],
+            fallback: allFallback
+        )
+        #expect(withNewKey == [.claudeCode])
+
+        // 5. Malformed legacy value falls back safely.
+        let testMalformed = TestDefaults()
+        defer { testMalformed.remove() }
+        let malformed = AppPreferences.loadPersistedEnabledProviders(
+            defaults: testMalformed.defaults,
+            legacyValues: ["usageMonitor.enabledProviders": "codex"],
+            fallback: allFallback
+        )
+        #expect(malformed == Set(ProviderID.allCases))
+    }
+
+    @Test("BL-031 P2-01: ordinary --probe allows zero enabled services, while --require-provider rejects unverified acceptance runs")
+    func probeOptionsExitCodePolicy() {
+        let ordinary = ProbeOptions(arguments: ["ACCUsageMonitor", "--probe"])
+        #expect(!ordinary.requireAtLeastOneProvider)
+        #expect(ordinary.exitCode(activeCount: 0, succeededCount: 0, failedCount: 0) == 0)
+        #expect(ordinary.exitCode(activeCount: 1, succeededCount: 1, failedCount: 0) == 0)
+        #expect(ordinary.exitCode(activeCount: 1, succeededCount: 0, failedCount: 1) == 1)
+
+        let strict = ProbeOptions(arguments: ["ACCUsageMonitor", "--probe", "--require-provider"])
+        #expect(strict.requireAtLeastOneProvider)
+        #expect(strict.exitCode(activeCount: 0, succeededCount: 0, failedCount: 0) == ProbeOptions.noVerifiedProviderExitCode)
+        #expect(strict.exitCode(activeCount: 1, succeededCount: 0, failedCount: 0) == ProbeOptions.noVerifiedProviderExitCode)
+        #expect(strict.exitCode(activeCount: 1, succeededCount: 1, failedCount: 0) == 0)
+        #expect(strict.exitCode(activeCount: 2, succeededCount: 1, failedCount: 1) == 1)
+    }
+
+    @Test("BL-031 P2-02: trailing unrelated JSON logs never mask Claude model calls, valid /usage results, or auth status")
+    func claudeJSONParsingIgnoresUnrelatedTrailingJSONLogs() throws {
+        let modelCall = #"{"type":"result","is_error":false,"num_turns":1,"total_cost_usd":0.012,"result":"Hello from model"}"#
+        let validUsage = #"{"type":"result","is_error":false,"num_turns":0,"total_cost_usd":0,"local_command":"usage","result":"Current session: 25% used · resets Dec 7 at 10:30pm (America/Los_Angeles)"}"#
+        let unrelatedLog = #"{"level":"info","msg":"telemetry flushed"}"#
+        let nonResultEvent = #"{"type":"system","is_error":false}"#
+
+        // Model call alone, with plain text, with unrelated JSON, or with a trailing non-result JSON event -> ModelCallDetected.
+        for output in [
+            modelCall,
+            modelCall + "\nplain trailing log line",
+            modelCall + "\n" + unrelatedLog,
+            modelCall + "\n" + nonResultEvent,
+        ] {
+            #expect(throws: ClaudeCodeProvider.ModelCallDetected.self) {
+                try ClaudeCodeProvider.parseUsageCommandOutput(
+                    stdout: Data(output.utf8), stderr: Data(), exitCode: 0, authStatus: nil
+                )
+            }
+        }
+
+        // Valid /usage followed by unrelated JSON or a non-result event still parses the real command result.
+        for output in [validUsage + "\n" + unrelatedLog, validUsage + "\n" + nonResultEvent] {
+            let snap = try ClaudeCodeProvider.parseUsageCommandOutput(
+                stdout: Data(output.utf8), stderr: Data(), exitCode: 0, authStatus: nil
+            )
+            #expect(snap.groups.first?.windows.first?.remainingPercent == 75)
+        }
+
+        // Unrelated JSON alone must not be misclassified as a valid no-usage-data network error.
+        do {
+            _ = try ClaudeCodeProvider.parseUsageCommandOutput(
+                stdout: Data(unrelatedLog.utf8), stderr: Data(), exitCode: 0, authStatus: nil
+            )
+            Issue.record("Expected failure for unrelated JSON only")
+        } catch let err as ProviderError {
+            #expect(err.kind == .processFailed)
+        }
+
+        // Auth status followed by unrelated JSON still decodes the real auth object.
+        let authWithTail = #"{"loggedIn":true,"subscriptionType":"max","planTier":"default_claude_max_5x"}"# + "\n" + unrelatedLog
+        let auth = ClaudeCodeProvider.parseAuthStatus(Data(authWithTail.utf8))
+        #expect(auth == ClaudeAuthStatus(loggedIn: true, subscriptionType: "max", planTier: "default_claude_max_5x"))
+    }
+
+    @Test("BL-031 P2-03: Antigravity long stderr with trailing help text classifies network, timeout and auth errors via shared rules")
+    func antigravityLongStderrSharesClassificationRules() {
+        let noise = "I1206 21:00:00.000001 1 server.go:100 " + String(repeating: "startup log noise ", count: 20)
+        let helpTail = """
+        Usage: agy usage [flags]
+        Run 'agy usage --help' for usage.
+        """
+        let cases: [(String, ProviderErrorKind)] = [
+            ("connect: network is unreachable", .networkFailure),
+            ("lookup api.example.com: no such host", .networkFailure),
+            ("server returned 503 Service Unavailable", .networkFailure),
+            ("upstream request timeout", .timeout),
+            ("session rejected: login required", .authRequired),
+            ("connect: connection refused", .networkFailure),
+        ]
+        for (line, expectedKind) in cases {
+            let raw = "\(noise)\n\(line)\n\(helpTail)"
+            let extracted = AntigravityProvider.extractMeaningfulErrorDetail(from: raw)
+            #expect(extracted == line, "Extracted '\(extracted)' instead of '\(line)'")
+            let classified = ProviderError.classifyFailure(provider: .antigravity, rawDetail: extracted, exitCode: 1)
+            #expect(classified.kind == expectedKind, "For '\(line)', got \(classified.kind) instead of \(expectedKind)")
+        }
+
+        // A trailing glog info line mentioning TLS must not shadow an earlier glog error line.
+        let glogWithTrailingInfo = """
+        \(noise)
+        E1206 21:00:01.000002 1 auth.go:88 session rejected: login required
+        I1206 21:00:02.000003 1 net.go:40 closing TLS connection pool
+        \(helpTail)
+        """
+        let extracted = AntigravityProvider.extractMeaningfulErrorDetail(from: glogWithTrailingInfo)
+        #expect(extracted.contains("login required"))
+        #expect(ProviderError.classifyFailure(provider: .antigravity, rawDetail: extracted, exitCode: 1).kind == .authRequired)
+    }
+}

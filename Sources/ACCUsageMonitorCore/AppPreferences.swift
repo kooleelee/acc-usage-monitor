@@ -38,6 +38,10 @@ public final class AppPreferences {
             pinMode, refreshInterval, menuBarPercent, widgetVisible, enabledProviders,
             anchorX, anchorTopY, hasAnchor, cardStyle,
         ]
+
+        static func legacyKey(for key: String) -> String {
+            legacyPrefix + key.dropFirst(prefix.count)
+        }
     }
 
     /// BL-021：把改名前旧应用 ID（`AppIdentity.legacyBundleIdentifier`）偏好域里的设置搬到新偏好域。
@@ -52,7 +56,7 @@ public final class AppPreferences {
         guard !defaults.bool(forKey: Keys.legacyPreferencesMigrated) else { return 0 }
         var copied = 0
         for key in Keys.migratable {
-            let legacyKey = Keys.legacyPrefix + key.dropFirst(Keys.prefix.count)
+            let legacyKey = Keys.legacyKey(for: key)
             guard defaults.object(forKey: key) == nil, let value = legacyValues?[legacyKey] else { continue }
             guard value is String || value is NSNumber || value is [String] else { continue }
             defaults.set(value, forKey: key)
@@ -144,17 +148,25 @@ public final class AppPreferences {
     }
 
     /// Thread-safe read helper for headless `--probe` CLI execution. Until the user picks services themselves,
-    /// `fallback` decides the default (all services when nil).
+    /// `fallback` decides the default (all services when nil). Before first-launch preference migration completes
+    /// (BL-021), pass `legacyValues` so `--probe` honors the user's pre-rename service selection read-only without
+    /// writing preferences (BL-031 P1-04).
     public nonisolated static func loadPersistedEnabledProviders(
         defaults: UserDefaults = .standard,
+        legacyValues: [String: Any]? = nil,
         fallback: (() -> Set<ProviderID>)? = nil
     ) -> Set<ProviderID> {
-        guard defaults.object(forKey: Keys.enabledProviders) != nil,
-              let rawList = defaults.stringArray(forKey: Keys.enabledProviders)
-        else {
-            return fallback?() ?? Set(ProviderID.allCases)
+        if defaults.object(forKey: Keys.enabledProviders) != nil,
+           let rawList = defaults.stringArray(forKey: Keys.enabledProviders)
+        {
+            return Set(rawList.compactMap(ProviderID.init(rawValue:)))
         }
-        return Set(rawList.compactMap(ProviderID.init(rawValue:)))
+        if !defaults.bool(forKey: Keys.legacyPreferencesMigrated),
+           let rawList = legacyValues?[Keys.legacyKey(for: Keys.enabledProviders)] as? [String]
+        {
+            return Set(rawList.compactMap(ProviderID.init(rawValue:)))
+        }
+        return fallback?() ?? Set(ProviderID.allCases)
     }
 
     /// BL-007 default for a user who never picked services: only those whose CLI is installed on this Mac, so a new

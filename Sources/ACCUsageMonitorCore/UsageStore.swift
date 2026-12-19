@@ -53,6 +53,9 @@ public final class UsageStore {
     /// When the request behind each provider's current snapshot started: a reset that passed while that request was
     /// in flight may not be reflected in it, so it still counts as due (F-08).
     @ObservationIgnored private var snapshotRequestedAt: [ProviderID: Date] = [:]
+    /// Latest refresh error per provider, kept across disable/re-enable until a fresh snapshot succeeds so a stale
+    /// cached tile never reverts to normal color without a new reading (BL-031 P1-02).
+    @ObservationIgnored private var lastRefreshErrors: [ProviderID: ProviderError] = [:]
     private var desiredClockActive = false
     private var desiredRefreshActive = false
     private var clockTimerActive = false
@@ -249,6 +252,14 @@ public final class UsageStore {
             states[id] = st
         }
 
+        for id in newlyEnabledIDs where preferences.isProviderEnabled(id) {
+            if let retainedError = lastRefreshErrors[id] {
+                var st = state(for: id)
+                st.status = .error(retainedError)
+                states[id] = st
+            }
+        }
+
         if refreshNewlyEnabled {
             for id in newlyEnabledIDs where preferences.isProviderEnabled(id) {
                 refreshProvider(id, force: false)
@@ -327,6 +338,12 @@ public final class UsageStore {
     private func handleProviderSuccess(id: ProviderID, generation: UInt64, snapshot: ProviderSnapshot, requestedAt: Date) {
         guard !isShutDown, preferences.isProviderEnabled(id), providerGenerations[id] == generation else { return }
         snapshotRequestedAt[id] = min(requestedAt, snapshot.fetchedAt)
+        lastRefreshErrors[id] = nil
+        if var handled = handledResetDates[id] {
+            let activeResetDates = Set(snapshot.groups.lazy.flatMap(\.windows).compactMap(\.resetState.date))
+            handled.formIntersection(activeResetDates)
+            handledResetDates[id] = handled.isEmpty ? nil : handled
+        }
         var st = state(for: id)
         st.snapshot = snapshot
         st.status = .ready
@@ -351,6 +368,7 @@ public final class UsageStore {
         Self.logger.warning(
             "Provider \(id.rawValue, privacy: .public) refresh failed [\(error.kind.rawValue, privacy: .public)]: \(detail, privacy: .private)"
         )
+        lastRefreshErrors[id] = error
         var st = state(for: id)
         st.status = .error(error)
         st.isRefreshing = false
@@ -584,16 +602,20 @@ public final class UsageStore {
     /// Delay after a reset before refreshing: lets the service roll the window over, and spreads out providers.
     static let resetRefreshDelayRange: ClosedRange<TimeInterval> = 20...50
 
-    /// Reset dates of provider `id`'s snapshot that passed at least `settle` seconds before `instant` and were still
-    /// ahead when the request behind that snapshot started.
+    /// Reset dates of provider `id`'s snapshot that passed at least `settle` seconds before `instant` and had not
+    /// yet finished their rollover settle period when the request behind that snapshot started (F-08, BL-031 P1-03).
+    /// A normal refresh fired shortly after reset (before `reset + lowerBound`) may still see the expired window;
+    /// keeping the date due preserves the scheduled post-settle refresh, while a post-settle refresh consumes it.
     private func passedResetDates(for id: ProviderID, at instant: Date, settle: TimeInterval = 0) -> Set<Date> {
         guard let snapshot = states[id]?.snapshot else { return [] }
         let basis = snapshotRequestedAt[id] ?? snapshot.fetchedAt
+        let settleCutoff = Self.resetRefreshDelayRange.lowerBound
         var dates: Set<Date> = []
         for window in snapshot.groups.lazy.flatMap(\.windows) {
             guard case let .scheduled(date) = window.resetState,
                   Sanitizer.isValidEpoch(date.timeIntervalSince1970),
-                  date.addingTimeInterval(settle) <= instant, date > basis
+                  date.addingTimeInterval(settle) <= instant,
+                  date.addingTimeInterval(settleCutoff) > basis
             else { continue }
             dates.insert(date)
         }
@@ -672,7 +694,9 @@ public final class UsageStore {
         // already refreshing is left unmarked: its result is re-checked when it lands (it may predate the reset).
         for id in providersDueForResetRefresh(at: instant, settle: Self.resetRefreshDelayRange.lowerBound)
         where !state(for: id).isRefreshing {
-            handledResetDates[id] = passedResetDates(for: id, at: instant, settle: Self.resetRefreshDelayRange.lowerBound)
+            handledResetDates[id, default: []].formUnion(
+                passedResetDates(for: id, at: instant, settle: Self.resetRefreshDelayRange.lowerBound)
+            )
             refreshProvider(id, force: false)
         }
         reconcileResetRefreshTimer()

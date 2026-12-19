@@ -401,26 +401,22 @@ public struct AntigravityProvider: UsageProvider, Sendable {
         }
 
         // Before falling back to `lines.last` (which may be CLI help text like `Run 'agy usage --help'`),
-        // scan backward for glog error/fatal lines (`E1206 ...` / `F1206 ...`) or actionable failure keywords (V-12).
+        // scan backward for glog error/fatal lines (`E1206 ...` / `F1206 ...`) or any line classified by
+        // `ProviderError.failureKind` (V-12, BL-031 P2-03). Skip glog info lines (`I1206 ...`) in this pass
+        // so a trailing info line mentioning `tls`/`dns` cannot shadow an earlier `E`/`F` or error line.
         if let glogOrActionable = lines.last(where: { line in
-            let lower = line.lowercased()
-            if lower.hasPrefix("usage:") || lower.hasPrefix("run '") || lower.hasPrefix("try '") {
-                return false
-            }
-            if isGlogErrorLine(line) {
-                return true
-            }
-            return lower.contains("unauthenticated")
-                || lower.contains("unauthorized")
-                || lower.contains("not logged in")
-                || lower.contains("timed out")
-                || lower.contains("i/o timeout")
-                || lower.contains("deadline exceeded")
-                || lower.contains("dial tcp")
-                || lower.contains("connection refused")
-                || lower.contains("connection reset")
+            guard !isHelpFooterLine(line) else { return false }
+            if isGlogErrorLine(line) { return true }
+            if isGlogInfoLine(line) { return false }
+            return ProviderError.failureKind(for: line) != .processFailed
         }) {
             return glogOrActionable
+        }
+
+        if let classifiedInfo = lines.last(where: { line in
+            !isHelpFooterLine(line) && ProviderError.failureKind(for: line) != .processFailed
+        }) {
+            return classifiedInfo
         }
 
         if let tail = lines.last, !tail.isEmpty {
@@ -429,14 +425,27 @@ public struct AntigravityProvider: UsageProvider, Sendable {
         return String(trimmed.suffix(280))
     }
 
-    private static func isGlogErrorLine(_ line: String) -> Bool {
+    private static func isHelpFooterLine(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        return lower.hasPrefix("usage:") || lower.hasPrefix("run '") || lower.hasPrefix("try '")
+    }
+
+    private static func isGlogLine(_ line: String, prefixes: (UInt8, UInt8)) -> Bool {
         let bytes = Array(line.utf8)
         guard bytes.count >= 6 else { return false }
-        guard bytes[0] == 0x45 || bytes[0] == 0x46 else { return false } // 'E' or 'F'
+        guard bytes[0] == prefixes.0 || bytes[0] == prefixes.1 else { return false }
         for idx in 1...4 where bytes[idx] < 0x30 || bytes[idx] > 0x39 {
             return false
         }
         return bytes[5] == 0x20 || bytes[5] == 0x09
+    }
+
+    private static func isGlogErrorLine(_ line: String) -> Bool {
+        isGlogLine(line, prefixes: (0x45, 0x46)) // 'E' or 'F'
+    }
+
+    private static func isGlogInfoLine(_ line: String) -> Bool {
+        isGlogLine(line, prefixes: (0x49, 0x49)) // 'I'
     }
 
     static func parseResetTime(_ raw: String?, remainingFraction: Double) -> QuotaResetState {

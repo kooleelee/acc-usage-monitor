@@ -122,14 +122,16 @@ private struct ModelProvider {
     var current: Int?
     var snapshot: Int?
     var status: ModelStatus = .idle
+    /// Latest refresh error retained across disable/re-enable until a fresh fetch succeeds (BL-031 P1-02).
+    var hasRetainedError = false
     var expectedStarts = 0
 }
 
 private enum Op: CustomStringConvertible {
     case refresh(ProviderID, force: Bool)
     case refreshAll(force: Bool)
-    case setEnabled(ProviderID, Bool)
-    case setAll(Bool)
+    case setEnabled(ProviderID, Bool, refresh: Bool)
+    case setAll(Bool, refresh: Bool)
     case cancelInFlight
     case resolve(ProviderID, newest: Bool, outcome: Int) // 0 success, 1 failure, 2 CancellationError, 3 ProviderError.cancelled
     case shutdown
@@ -138,8 +140,8 @@ private enum Op: CustomStringConvertible {
         switch self {
         case let .refresh(id, force): return "refresh(\(id.rawValue), force: \(force))"
         case let .refreshAll(force): return "refreshAll(force: \(force))"
-        case let .setEnabled(id, on): return "setEnabled(\(id.rawValue), \(on))"
-        case let .setAll(on): return "setAll(\(on))"
+        case let .setEnabled(id, on, refresh): return "setEnabled(\(id.rawValue), \(on), refresh: \(refresh))"
+        case let .setAll(on, refresh): return "setAll(\(on), refresh: \(refresh))"
         case .cancelInFlight: return "cancelInFlight"
         case let .resolve(id, newest, outcome): return "resolve(\(id.rawValue), newest: \(newest), outcome: \(outcome))"
         case .shutdown: return "shutdown"
@@ -214,6 +216,11 @@ struct StatePropertyTests {
                 if m.status == .loading || m.status == .error { m.status = m.snapshot != nil ? .ready : .idle }
                 model[id] = m
             }
+            func modelRestoreRetainedError(_ id: ProviderID) {
+                guard var m = model[id], m.enabled, m.hasRetainedError else { return }
+                m.status = .error
+                model[id] = m
+            }
 
             let steps = rng.int(15...40)
             for _ in 0..<steps {
@@ -223,8 +230,8 @@ struct StatePropertyTests {
                 switch roll {
                 case 0..<18: op = .refresh(id, force: rng.bool())
                 case 18..<26: op = .refreshAll(force: rng.bool())
-                case 26..<40: op = .setEnabled(id, rng.bool())
-                case 40..<46: op = .setAll(rng.bool())
+                case 26..<40: op = .setEnabled(id, rng.bool(), refresh: rng.bool(0.7))
+                case 40..<46: op = .setAll(rng.bool(), refresh: rng.bool(0.7))
                 case 46..<52: op = .cancelInFlight
                 case 52..<99: op = .resolve(id, newest: rng.bool(0.3), outcome: rng.pick([0, 0, 0, 1, 1, 2, 3]))
                 default: op = .shutdown
@@ -239,28 +246,34 @@ struct StatePropertyTests {
                 case let .refreshAll(force):
                     for i in ids { modelRefresh(i, force: force) }
                     store.refreshAll(force: force)
-                case let .setEnabled(id, on):
+                case let .setEnabled(id, on, refresh):
                     if !shutDown {
                         if on {
                             let wasEnabled = model[id]!.enabled
                             model[id]!.enabled = true
-                            if !wasEnabled { modelRefresh(id, force: false) }
+                            if !wasEnabled {
+                                modelRestoreRetainedError(id)
+                                if refresh { modelRefresh(id, force: false) }
+                            }
                         } else {
                             modelDisable(id)
                         }
                     }
-                    store.setProviderEnabled(id, enabled: on)
-                case let .setAll(on):
+                    store.setProviderEnabled(id, enabled: on, refreshIfEnabled: refresh)
+                case let .setAll(on, refresh):
                     if !shutDown {
                         if on {
                             let newly = ids.filter { !model[$0]!.enabled }
                             for i in ids { model[i]!.enabled = true }
-                            for i in newly { modelRefresh(i, force: false) }
+                            for i in newly { modelRestoreRetainedError(i) }
+                            if refresh {
+                                for i in newly { modelRefresh(i, force: false) }
+                            }
                         } else {
                             for i in ids { modelDisable(i) }
                         }
                     }
-                    store.setAllProvidersEnabled(on)
+                    store.setAllProvidersEnabled(on, refreshNewlyEnabled: refresh)
                 case .cancelInFlight:
                     for i in ids where model[i]!.current != nil {
                         model[i]!.current = nil
@@ -275,8 +288,8 @@ struct StatePropertyTests {
                     if !shutDown, var m = model[id], m.enabled, m.current == target {
                         landed += 1
                         switch outcome {
-                        case 0: m.snapshot = target; m.status = .ready
-                        case 1: m.status = .error
+                        case 0: m.snapshot = target; m.status = .ready; m.hasRetainedError = false
+                        case 1: m.status = .error; m.hasRetainedError = true
                         default: if m.status == .loading { m.status = .idle }
                         }
                         m.refreshing = false

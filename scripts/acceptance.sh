@@ -25,7 +25,13 @@ echo "==> [1/4] 单元测试 + Release 编译 + 签名校验"
 "$ROOT_DIR/scripts/build_app.sh" || fail "build_app.sh 未通过（单测、编译或签名，见上方输出）"
 
 echo "==> [2/4] --probe 读取各已启用服务"
-"$APP_BIN" --probe || fail "--probe 退出码非 0（多为网络、未登录或命令行未安装，见上方输出）"
+"$APP_BIN" --probe --require-provider
+PROBE_STATUS=$?
+if [[ $PROBE_STATUS -eq 2 ]]; then
+    fail "真实额度读取未验证（当前未启用任何监控服务，请先在菜单「监控服务」中至少勾选一项后再验收）"
+elif [[ $PROBE_STATUS -ne 0 ]]; then
+    fail "--probe 退出码非 0（多为网络、未登录或命令行未安装，见上方输出）"
+fi
 
 echo "==> [3/4] 重启桌面小组件"
 pkill -x ACCUsageMonitor 2>/dev/null || true

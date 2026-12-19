@@ -134,7 +134,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             let generation = s.generation
             let newTask = Task.detached(priority: .utility) { [self] in
                 defer { finishRun(generation: generation) }
-                return try await runOnce()
+                return try await runOnce(generation: generation)
             }
             s.inFlight = newTask
             s.liveWaiters += 1
@@ -184,11 +184,29 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         }
     }
 
-    private func runOnce() async throws -> ProviderSnapshot {
+    /// Aborts before launching a new child process when every caller has already left (disabled / sleep / lock).
+    /// Clears `inFlight` atomically under the lock so a new caller arriving at that instant starts a fresh run
+    /// rather than joining this cancelled one, while never terminating any already-running `tail` process (BL-031 P1-01).
+    private func abortIfNoWaiters(generation: UInt64) throws {
+        let shouldContinue = runState.withLock { s -> Bool in
+            guard s.liveWaiters > 0 else {
+                if s.generation == generation { s.inFlight = nil }
+                return false
+            }
+            return true
+        }
+        if !shouldContinue {
+            throw ProviderError(provider: .claudeCode, kind: .cancelled, userMessage: "已取消 Claude Code 刷新")
+        }
+    }
+
+    private func runOnce(generation: UInt64) async throws -> ProviderSnapshot {
+        try abortIfNoWaiters(generation: generation)
         // Never start while the previous claude process is still finishing (sequential, like `auth status` below).
         if let previous = runState.withLock({ $0.tail }) {
             await previous.value
         }
+        try abortIfNoWaiters(generation: generation)
         let resolved = try resolveExecutable()
         let environment = CLIEnvironment.whitelistedEnvironment(
             sourceEnv: testSourceEnv ?? ProcessInfo.processInfo.environment,
@@ -216,6 +234,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         } else {
             observer = nil
         }
+        try abortIfNoWaiters(generation: generation)
         let usageRun = Task.detached(priority: .utility) { [timeoutSeconds] () throws -> ProcessResult in
             defer { gate.resolve(.processEnded) }
             return try await ProcessRunner.runOneShot(
@@ -352,7 +371,9 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     // MARK: - Pure Testable Parsers
 
     static func parseAuthStatus(_ data: Data) -> ClaudeAuthStatus? {
-        guard let dto = decodeLastJSONObject(ClaudeAuthStatusDTO.self, from: data) else { return nil }
+        guard let dto = decodeJSONObjects(ClaudeAuthStatusDTO.self, from: data, where: \.hasPayload).last else {
+            return nil
+        }
         return ClaudeAuthStatus(
             loggedIn: dto.loggedIn,
             subscriptionType: dto.subscriptionType,
@@ -368,13 +389,11 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         now: Date = Date(),
         stderrTruncated: Bool = false
     ) throws -> ProviderSnapshot {
-        let dto = decodeLastJSONObject(ClaudeCLIResultDTO.self, from: stdout)
-        if let dto {
-            let wentToModel = (dto.numTurns ?? 0) > 0
-                || (dto.totalCostUsd ?? 0) > 0
-                || (dto.localCommand.map { $0 != "usage" } ?? false)
-            if wentToModel { throw ModelCallDetected() }
+        let candidates = decodeJSONObjects(ClaudeCLIResultDTO.self, from: stdout, where: \.hasPayload)
+        if candidates.contains(where: \.indicatesModelCall) {
+            throw ModelCallDetected()
         }
+        let dto = candidates.last(where: \.isCommandResult) ?? candidates.last
 
         let text = dto?.result ?? ""
         let loginExpiresAt = dto?.credentialExpiresAt.flatMap(QuotaWindow.parseISO8601)
@@ -690,17 +709,28 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         return out
     }
 
-    /// Decodes the whole output, or else its last line that decodes (tolerates leading warning lines).
-    private static func decodeLastJSONObject<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+    /// Decodes the whole output when it is a single matching JSON object, or else every line that decodes to one
+    /// (tolerates leading/trailing warnings and skips unrelated JSON log objects whose fields are all optional,
+    /// BL-031 P2-02).
+    private static func decodeJSONObjects<T: Decodable>(
+        _ type: T.Type,
+        from data: Data,
+        where predicate: (T) -> Bool
+    ) -> [T] {
         let decoder = JSONDecoder()
-        if let whole = try? decoder.decode(T.self, from: data) { return whole }
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        for line in text.split(whereSeparator: \.isNewline).reversed() {
+        if let whole = try? decoder.decode(T.self, from: data) {
+            return predicate(whole) ? [whole] : []
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        var objects: [T] = []
+        for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard trimmed.hasPrefix("{"), let lineData = trimmed.data(using: .utf8) else { continue }
-            if let decoded = try? decoder.decode(T.self, from: lineData) { return decoded }
+            if let decoded = try? decoder.decode(T.self, from: lineData), predicate(decoded) {
+                objects.append(decoded)
+            }
         }
-        return nil
+        return objects
     }
 }
 
@@ -717,6 +747,10 @@ private struct ClaudeAuthStatusDTO: Decodable {
     let loggedIn: Bool?
     let subscriptionType: String?
     let planTier: String?
+
+    var hasPayload: Bool {
+        loggedIn != nil || subscriptionType != nil || planTier != nil
+    }
 }
 
 private struct ClaudeCLIResultDTO: Decodable {
@@ -727,6 +761,26 @@ private struct ClaudeCLIResultDTO: Decodable {
     let totalCostUsd: Double?
     let localCommand: String?
     let credentialExpiresAt: String?
+
+    var isCommandResult: Bool {
+        type?.lowercased() == "result"
+    }
+
+    var hasPayload: Bool {
+        isCommandResult
+            || isError != nil
+            || result != nil
+            || numTurns != nil
+            || totalCostUsd != nil
+            || localCommand != nil
+            || credentialExpiresAt != nil
+    }
+
+    var indicatesModelCall: Bool {
+        (numTurns ?? 0) > 0
+            || (totalCostUsd ?? 0) > 0
+            || (localCommand.map { $0 != "usage" } ?? false)
+    }
 
     enum CodingKeys: String, CodingKey {
         case type
