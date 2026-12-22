@@ -36,7 +36,7 @@ private func genCodexWindow(_ rng: inout PRNG) -> CodexWindowSpec? {
     guard rng.bool(0.8) else { return nil }
     let used: Double = rng.pick([-5, 0, 0.05, 0.1, 0.5, 31.4, 99.95, 100, 150, rng.double(0...100)])
     let minutes: Int? = rng.pick([nil, 300, 10_080, 1_440, 60, 45, 0, -5, 900, 43_200, rng.int(1...20_000)])
-    let resetsAt: Double? = rng.pick([nil, 0, -5, 86_400, 86_401, rng.double(1.7e9...4.0e9), 5e9, 1e300])
+    let resetsAt: Double? = rng.pick([nil, 0, -5, 86_400, 86_401, rng.double(1.7e9...4.0e9), 5e9, 1e300, 1_800_000_000 + rng.double(0...700_000)])
     return CodexWindowSpec(used: used, minutes: minutes, resetsAt: resetsAt)
 }
 
@@ -147,7 +147,13 @@ struct ParserPropertyTests {
                     case .untouched:
                         guard full else { return false }
                     case let .scheduled(date):
-                        guard !full, Sanitizer.isValidEpoch(date.timeIntervalSince1970) else { return false }
+                        guard Sanitizer.isValidEpoch(date.timeIntervalSince1970) else { return false }
+                        // BL-010 / BL-032: a full window counts down only when it has started.
+                        if full {
+                            guard let minutes = w.windowMinutes, date > parseNow,
+                                  date.timeIntervalSince(parseNow) < Double(minutes) * 60 - QuotaWindow.rollingResetTolerance
+                            else { return false }
+                        }
                     case .unknown:
                         // Unknown only when the reset is missing/0 on a used window, or out of range (R2-22).
                         if let r = s.resetsAt, Sanitizer.isValidEpoch(r) { return false }

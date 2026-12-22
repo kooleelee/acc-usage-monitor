@@ -106,7 +106,7 @@ If you installed from Releases, run `/Applications/ACC用量监测.app/Contents/
 ## Known limitations
 
 - **Claude may show stale data while offline.** When offline or rate-limited, the Claude Code CLI returns a local snapshot up to an hour old as if it were fresh; nothing in its output tells the two apart. The widget then shows it as just updated, and the per-model weekly rows disappear for a while.
-- **Claude usage under 1% shows as full (100%).** The CLI rounds usage down, so it can't be told apart from a full quota.
+- **Claude usage under 1% shows as full (100%).** The CLI rounds usage down, so the percentage stays at 100%; a reset countdown next to it means the window has already started.
 
 ## Privacy
 

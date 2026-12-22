@@ -147,7 +147,7 @@ public struct AntigravityProvider: UsageProvider, Sendable {
             let windows: [QuotaWindow] = sortedBuckets.prefix(Sanitizer.maxWindowsPerGroup).enumerated().map { wIdx, bucket in
                 let (label, shortLabel, minutes) = windowMeta(for: bucket)
                 let clamped = QuotaWindow.clampFraction(bucket.remainingFraction)
-                let resetState = parseResetTime(bucket.resetTime, remainingFraction: clamped)
+                let resetState = parseResetTime(bucket.resetTime, remainingFraction: clamped, windowMinutes: minutes, now: now)
                 return QuotaWindow(
                     id: "\(bucket.id)-\(wIdx)",
                     label: label,
@@ -448,13 +448,19 @@ public struct AntigravityProvider: UsageProvider, Sendable {
         isGlogLine(line, prefixes: (0x49, 0x49)) // 'I'
     }
 
-    static func parseResetTime(_ raw: String?, remainingFraction: Double) -> QuotaResetState {
+    static func parseResetTime(
+        _ raw: String?, remainingFraction: Double, windowMinutes: Int?, now: Date
+    ) -> QuotaResetState {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return QuotaWindow.resetState(epoch: nil, remainingFraction: remainingFraction)
+            return QuotaWindow.resetState(
+                epoch: nil, remainingFraction: remainingFraction, windowMinutes: windowMinutes, now: now
+            )
         }
         // An unreadable time is unknown, never "untouched".
         guard let date = QuotaWindow.parseISO8601(raw) else { return .unknown }
-        return QuotaWindow.resetState(epoch: date.timeIntervalSince1970, remainingFraction: remainingFraction)
+        return QuotaWindow.resetState(
+            epoch: date.timeIntervalSince1970, remainingFraction: remainingFraction, windowMinutes: windowMinutes, now: now
+        )
     }
 }
 

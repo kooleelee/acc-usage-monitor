@@ -117,7 +117,7 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
         self.shortLabel = Sanitizer.sanitizeText(shortLabel, maxLength: 16)
         let clamped = Self.clampFraction(remainingFraction)
         self.remainingFraction = clamped
-        self.resetState = Self.normalizedResetState(resetState, remainingFraction: clamped)
+        self.resetState = resetState
         self.windowMinutes = windowMinutes
     }
 
@@ -143,19 +143,35 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
         case id, label, shortLabel, remainingFraction, resetState, windowMinutes
     }
 
-    /// BL-010: When the quota is (effectively) 100%, nothing has been consumed in the current window.
-    /// Upstream APIs (Codex / Claude / Antigravity) then report a rolling `now + window` reset time,
-    /// which shows up as a misleading `4h 59m` countdown that snaps back after every refresh.
-    /// Normalize any full window to `.untouched` ("Full") — also applied to cached snapshots on decode.
+    /// At or above this the CLIs may be reporting an unused window, or usage too small to show (Claude Code rounds
+    /// anything under 1% down to 0%). The reset time tells the two apart, see `resetState`.
     public static let fullQuotaThreshold = 0.999
+
+    /// An unused window's reset time is `now + window` and rolls forward with every query; a started window's is fixed.
+    /// Differences up to this long count as rolling (clock skew, slow answers, CLIs that print whole minutes).
+    static let rollingResetTolerance: TimeInterval = 5 * 60
 
     /// The reset rule all three providers share (V-08, R2-22): no reset time, or the 1970 placeholder, means
     /// untouched only when the window is actually full; a plausible date is scheduled; anything else is unknown.
-    static func resetState(epoch: Double?, remainingFraction: Double) -> QuotaResetState {
+    ///
+    /// A full window keeps its date only if it has demonstrably started (BL-032). Otherwise the date is the rolling
+    /// `now + window`, whose `4h 59m` countdown would snap back after every refresh (BL-010), so it is untouched.
+    /// Must be decided here, at fetch time: later (e.g. on loading a cache) every date looks closer than a full window.
+    static func resetState(epoch: Double?, remainingFraction: Double, windowMinutes: Int?, now: Date) -> QuotaResetState {
+        let isFull = remainingFraction >= fullQuotaThreshold
         guard let epoch, epoch.isFinite, epoch > Sanitizer.minValidEpochSeconds else {
-            return remainingFraction >= fullQuotaThreshold ? .untouched : .unknown
+            return isFull ? .untouched : .unknown
         }
-        return Sanitizer.isValidEpoch(epoch) ? .scheduled(Date(timeIntervalSince1970: epoch)) : .unknown
+        guard Sanitizer.isValidEpoch(epoch) else { return .unknown }
+        let date = Date(timeIntervalSince1970: epoch)
+        guard isFull else { return .scheduled(date) }
+        return hasStarted(resetDate: date, windowMinutes: windowMinutes, now: now) ? .scheduled(date) : .untouched
+    }
+
+    private static func hasStarted(resetDate: Date, windowMinutes: Int?, now: Date) -> Bool {
+        guard let windowMinutes, windowMinutes > 0 else { return false }
+        let left = resetDate.timeIntervalSince(now)
+        return left > 0 && left < Double(windowMinutes) * 60 - rollingResetTolerance
     }
 
     private static let isoWithFraction = Date.ISO8601FormatStyle().year().month().day()
@@ -165,12 +181,6 @@ public struct QuotaWindow: Codable, Identifiable, Equatable, Sendable {
     static func parseISO8601(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return (try? Date(trimmed, strategy: isoWithFraction)) ?? (try? Date(trimmed, strategy: Date.ISO8601FormatStyle()))
-    }
-
-    static func normalizedResetState(_ state: QuotaResetState, remainingFraction: Double) -> QuotaResetState {
-        guard case .scheduled = state else { return state }
-        // Same 0.999 threshold as the three provider parsers (F-05): 0.1%–0.5% real usage keeps its real countdown.
-        return clampFraction(remainingFraction) >= fullQuotaThreshold ? .untouched : state
     }
 
     public static func clampFraction(_ raw: Double) -> Double {

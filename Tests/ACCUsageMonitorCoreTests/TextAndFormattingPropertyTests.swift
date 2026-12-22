@@ -60,15 +60,25 @@ struct TextAndFormattingPropertyTests {
 
     // MARK: QuotaWindow arithmetic & normalization
 
-    @Test("NaN/Inf clamp, BL-010, F-05: percent stays 0…100, used + remaining = 100, full windows never count down, 0.1–0.5% usage keeps its countdown")
+    @Test("NaN/Inf clamp, BL-010, BL-032, F-05: percent stays 0…100, used + remaining = 100, full windows count down only once started, 0.1–0.5% usage keeps its countdown")
     func quotaWindowArithmetic() {
-        let reset = Date(timeIntervalSince1970: 1_900_000_000)
-        forAll(PropertyConfig.scaled(2_000), generate: { (rng: inout PRNG) in Gen.edgeDouble(&rng) }) { (f: Double) -> Bool in
-            let w = QuotaWindow(id: "w", label: "L", shortLabel: "S", remainingFraction: f, resetState: .scheduled(reset))
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        forAll(
+            PropertyConfig.scaled(2_000),
+            generate: { (rng: inout PRNG) -> (Double, Double) in (Gen.edgeDouble(&rng), rng.double(1...19_000)) }
+        ) { (c: (Double, Double)) -> Bool in
+            let (f, left) = c
+            // Built from the epoch, as the parsers do, so equality is exact.
+            let reset = Date(timeIntervalSince1970: now.timeIntervalSince1970 + left)
+            let w = QuotaWindow(id: "w", label: "L", shortLabel: "S", remainingFraction: f, resetState: .unknown)
             guard w.remainingFraction.isFinite, (0...1).contains(w.remainingFraction) else { return false }
             guard (0...100).contains(w.remainingPercent), w.usedPercent + w.remainingPercent == 100 else { return false }
             let full = w.remainingFraction >= QuotaWindow.fullQuotaThreshold
-            return full ? w.resetState == .untouched : w.resetState == .scheduled(reset)
+            let started = reset.timeIntervalSince(now) < 300 * 60 - QuotaWindow.rollingResetTolerance
+            let state = QuotaWindow.resetState(
+                epoch: reset.timeIntervalSince1970, remainingFraction: w.remainingFraction, windowMinutes: 300, now: now
+            )
+            return state == (full && !started ? .untouched : .scheduled(reset))
         }
     }
 

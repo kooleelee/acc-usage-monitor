@@ -456,7 +456,8 @@ public struct CodexProvider: UsageProvider, Sendable {
                         primary,
                         id: "\(key)-primary",
                         defaultLabel: "5小时额度",
-                        defaultShort: "5小时"
+                        defaultShort: "5小时",
+                        now: now
                     )
                 )
             }
@@ -466,7 +467,8 @@ public struct CodexProvider: UsageProvider, Sendable {
                         secondary,
                         id: "\(key)-secondary",
                         defaultLabel: "每周额度",
-                        defaultShort: "每周"
+                        defaultShort: "每周",
+                        now: now
                     )
                 )
             }
@@ -515,7 +517,8 @@ public struct CodexProvider: UsageProvider, Sendable {
         _ dto: CodexRateLimitWindowDTO,
         id: String,
         defaultLabel: String,
-        defaultShort: String
+        defaultShort: String,
+        now: Date
     ) -> QuotaWindow {
         let clampedUsed = dto.usedPercent.isFinite ? min(max(dto.usedPercent, 0.0), 100.0) : 100.0
         let remainingFraction = QuotaWindow.clampFraction((100.0 - clampedUsed) / 100.0)
@@ -532,7 +535,9 @@ public struct CodexProvider: UsageProvider, Sendable {
             label: label,
             shortLabel: shortLabel,
             remainingFraction: remainingFraction,
-            resetState: QuotaWindow.resetState(epoch: dto.resetsAt, remainingFraction: remainingFraction),
+            resetState: QuotaWindow.resetState(
+                epoch: dto.resetsAt, remainingFraction: remainingFraction, windowMinutes: minutes, now: now
+            ),
             windowMinutes: minutes
         )
     }

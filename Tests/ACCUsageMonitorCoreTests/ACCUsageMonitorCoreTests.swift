@@ -2007,52 +2007,78 @@ struct MultiProviderMenuBarTests {
     }
 }
 
-// MARK: - BL-010: Full quota must not show a rolling reset countdown
+// MARK: - BL-010 / BL-032: A full window counts down only once it has started
 
-@Suite("BL-010 Full Quota Reset Normalization")
+@Suite("BL-010 / BL-032 Full Quota Reset Time")
 struct FullQuotaResetTests {
-    @Test("100% remaining with scheduled reset normalizes to untouched (Full)")
-    func fullWindowIsUntouched() throws {
-        let rolling = Date().addingTimeInterval(4 * 3600 + 59 * 60)
-        let full = QuotaWindow(id: "w", label: "5h", shortLabel: "5h", remainingFraction: 1.0, resetState: .scheduled(rolling), windowMinutes: 300)
-        #expect(full.resetState == .untouched)
-        #expect(QuotaFormatter.formatShortCountdown(for: full.resetState) == "Full")
-
-        // >= 0.999 (same threshold as provider parsers) -> Full
-        let nearlyFull = QuotaWindow(id: "w", label: "5h", shortLabel: "5h", remainingFraction: 0.9995, resetState: .scheduled(rolling))
-        #expect(nearlyFull.resetState == .untouched)
-
-        // F-05: 0.4% real usage displays 100% but keeps its real countdown
-        let slightlyUsed = QuotaWindow(id: "w", label: "5h", shortLabel: "5h", remainingFraction: 0.996, resetState: .scheduled(rolling))
-        #expect(slightlyUsed.remainingPercent == 100)
-        #expect(slightlyUsed.resetState == .scheduled(rolling))
-
-        // Partially used keeps the real countdown
-        let used = QuotaWindow(id: "w", label: "5h", shortLabel: "5h", remainingFraction: 0.99, resetState: .scheduled(rolling))
-        #expect(used.resetState == .scheduled(rolling))
-
-        // Unknown stays unknown
-        let unknown = QuotaWindow(id: "w", label: "5h", shortLabel: "5h", remainingFraction: 1.0, resetState: .unknown)
-        #expect(unknown.resetState == .unknown)
+    private static let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private static func state(_ fraction: Double, resetIn: TimeInterval?, minutes: Int?) -> QuotaResetState {
+        QuotaWindow.resetState(
+            epoch: resetIn.map { now.timeIntervalSince1970 + $0 }, remainingFraction: fraction, windowMinutes: minutes, now: now
+        )
     }
 
-    @Test("Providers and cached snapshots report Full for untouched windows with rolling reset")
-    func providersAndCacheNormalize() throws {
-        let claude = """
-        Current session: 0% used · resets Apr 11, 2030 at 7am (UTC)
-        Current week (all models): 10% used · resets Apr 17, 2030 at 12am (UTC)
-        """
-        let windows = ClaudeCodeProvider.parseUsageText(claude).windows
-        #expect(windows.count == 2)
-        #expect(windows[0].resetState == .untouched)
-        #expect(windows[1].resetState.date != nil)
+    @Test("Full window: rolling reset is untouched, a fixed reset inside the window keeps its countdown")
+    func startedVersusRolling() {
+        let h = 3600.0
+        // BL-010: rolling `now + window`, with skew and minute rounding either way.
+        for skew in [-240.0, -60, 0, 60, 240] {
+            #expect(Self.state(1, resetIn: 5 * h + skew, minutes: 300) == .untouched)
+            #expect(Self.state(1, resetIn: 168 * h + skew, minutes: 10_080) == .untouched)
+        }
+        // BL-032: started, usage too small to show.
+        #expect(Self.state(1, resetIn: 3.5 * h, minutes: 300) == .scheduled(Self.now.addingTimeInterval(3.5 * h)))
+        #expect(Self.state(0.9995, resetIn: 60, minutes: 300) == .scheduled(Self.now.addingTimeInterval(60)))
+        #expect(Self.state(1, resetIn: 50 * h, minutes: 10_080) == .scheduled(Self.now.addingTimeInterval(50 * h)))
+        // Cannot tell, already over, or no time at all.
+        #expect(Self.state(1, resetIn: 3.5 * h, minutes: nil) == .untouched)
+        #expect(Self.state(1, resetIn: -60, minutes: 300) == .untouched)
+        #expect(Self.state(1, resetIn: nil, minutes: 300) == .untouched)
+        // F-05: visible usage always keeps its date, even right after the window started.
+        #expect(Self.state(0.996, resetIn: 5 * h, minutes: 300) == .scheduled(Self.now.addingTimeInterval(5 * h)))
+        #expect(Self.state(0.5, resetIn: nil, minutes: 300) == .unknown)
+    }
 
-        let original = QuotaWindow(id: "w", label: "5h", shortLabel: "5h", remainingFraction: 0.5, resetState: .scheduled(Date(timeIntervalSince1970: 1_900_000_000)))
-        var json = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
-        json = json.replacingOccurrences(of: "0.5", with: "1")
-        let decoded = try JSONDecoder().decode(QuotaWindow.self, from: Data(json.utf8))
-        #expect(decoded.remainingPercent == 100)
-        #expect(decoded.resetState == .untouched)
+    @Test("All three providers keep the reset time of a started window reported as 0% used")
+    func providersKeepStartedReset() throws {
+        let reset = Date(timeIntervalSince1970: 1_800_000_000 + 3 * 3600)
+        let iso = reset.formatted(.iso8601)
+
+        let line = Data("""
+        {"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":\(Int(reset.timeIntervalSince1970))},"secondary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":\(1_800_000_000 + 604_800)}}}}
+        """.utf8)
+        guard case let .rateLimits(codex)? = try CodexProvider.parseJSONRPCLine(line, now: Self.now) else {
+            Issue.record("no codex snapshot")
+            return
+        }
+        #expect(codex.groups[0].windows.map(\.resetState) == [.scheduled(reset), .untouched])
+
+        let agy = try AntigravityProvider.parseUsageOutput("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
+          {"id":"g-5h","window":"5h","remaining_fraction":0.9996,"reset_time":"\(iso)"},
+          {"id":"g-w","window":"weekly","remaining_fraction":1}]}]}}}
+        """, now: Self.now)
+        #expect(agy.groups[0].windows.map(\.resetState) == [.scheduled(reset), .untouched])
+
+        // 2027-01-15 08:00 UTC is `now`.
+        let claude = ClaudeCodeProvider.parseUsageText("""
+        Current session: 0% used · resets Jan 15 at 11am (UTC)
+        Current week (all models): 0% used · resets Jan 22 at 8am (UTC)
+        Current week (Sonnet only): 0% used · resets garbage
+        """, now: Self.now).windows
+        #expect(claude.map(\.resetState) == [.scheduled(reset), .untouched, .unknown])
+        #expect(claude[0].remainingPercent == 100)
+    }
+
+    @Test("A started full window survives the cache unchanged")
+    func cacheKeepsStartedReset() throws {
+        let window = QuotaWindow(
+            id: "w", label: "5h", shortLabel: "5h", remainingFraction: 1,
+            resetState: .scheduled(Self.now.addingTimeInterval(3600)), windowMinutes: 300
+        )
+        let decoded = try JSONDecoder().decode(QuotaWindow.self, from: JSONEncoder().encode(window))
+        #expect(decoded == window)
+        #expect(QuotaFormatter.formatShortCountdown(for: decoded.resetState, now: Self.now) == "1h")
     }
 }
 

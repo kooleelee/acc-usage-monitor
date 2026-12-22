@@ -791,6 +791,10 @@ private struct QuotaTile: View {
             }
         }()
 
+        // BL-032: `Sonnet` + `100%` + `6d 23h` only fits the 100pt content width with a slightly smaller
+        // percentage and the mini card's spaceless countdown (`6d23h`).
+        let isTight = showsLabel && window.remainingPercent == 100 && countdown != nil
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 if showsLabel {
@@ -825,10 +829,10 @@ private struct QuotaTile: View {
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 1) {
                         Text("\(window.remainingPercent)")
-                            .font(.system(size: showsLabel ? 15 : 19, weight: .bold, design: .rounded))
+                            .font(.system(size: showsLabel ? (isTight ? 13 : 15) : 19, weight: .bold, design: .rounded))
                             .monospacedDigit()
                         Text("%")
-                            .font(.system(size: showsLabel ? 9.5 : 11, weight: .semibold, design: .rounded))
+                            .font(.system(size: showsLabel ? (isTight ? 8 : 9.5) : 11, weight: .semibold, design: .rounded))
                             .opacity(0.6)
                     }
                     .foregroundStyle(colors.number)
@@ -839,12 +843,12 @@ private struct QuotaTile: View {
                     Spacer(minLength: 4)
 
                     if let countdown {
-                        Text(countdown)
+                        Text(isTight ? countdown.replacingOccurrences(of: " ", with: "") : countdown)
                             .font(.system(size: showsLabel ? 10.5 : 11, weight: .medium, design: .rounded))
                             .foregroundStyle(colors.countdown)
                             .monospacedDigit()
                             .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                            .minimumScaleFactor(isTight ? 0.65 : 0.7)
                             .layoutPriority(1)
                     }
                 }

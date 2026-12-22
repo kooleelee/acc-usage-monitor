@@ -494,13 +494,16 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             let remaining = QuotaWindow.clampFraction((100 - clampedUsed) / 100)
             let resetState: QuotaResetState
             if let resetText = resetsText(in: String(line[restRange])) {
-                if let date = parseResetText(resetText, now: now), Sanitizer.isValidEpoch(date.timeIntervalSince1970) {
-                    resetState = .scheduled(date)
-                } else {
-                    resetState = .unknown
-                }
+                // An unreadable time is unknown, never "untouched".
+                resetState = parseResetText(resetText, now: now).map {
+                    QuotaWindow.resetState(
+                        epoch: $0.timeIntervalSince1970, remainingFraction: remaining, windowMinutes: kind.minutes, now: now
+                    )
+                } ?? .unknown
             } else {
-                resetState = QuotaWindow.resetState(epoch: nil, remainingFraction: remaining)
+                resetState = QuotaWindow.resetState(
+                    epoch: nil, remainingFraction: remaining, windowMinutes: kind.minutes, now: now
+                )
             }
             windows.append(
                 QuotaWindow(
