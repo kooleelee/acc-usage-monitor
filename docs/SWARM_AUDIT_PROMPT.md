@@ -71,7 +71,7 @@
 - 时间量级：防抖 / 重试延迟要与超时上限匹配；同一语义的阈值或周期常量全仓只定义一处，改之前先搜同类常量。
 - 窗口位置：临时交互状态按服务 ID 隔离；程序化改尺寸回写锚点前检查 `wasAtSavedAnchor`，否则会用临时夹紧值覆盖外接屏坐标。
 
-【已知副作用（审查修复方案时对照）】异步观察者与同步标志位竞态；删除开机自启登记前 `bootout` 会把自己杀掉；GCD 线程上 `Task.isCancelled` 不生效；无条件回写锚点覆盖外接屏坐标；Swift 合成的 `Decodable` 绕过 `init` 里的净化；规范化 `PATH` 破坏 nvm / npm 同级 `bin/node`；强制 `0700` 误杀标准 `0755` 系统目录与本机 `0775 admin` 的 `/opt/homebrew/bin`；未建进程组就 `kill(-pid, ...)`。
+【已知副作用（审查修复方案时对照）】异步观察者与同步标志位竞态；删除开机自启登记前 `bootout` 会把自己杀掉；GCD 线程上 `Task.isCancelled` 不生效；无条件回写锚点覆盖外接屏坐标；Swift 合成的 `Decodable` 绕过 `init` 里的净化；规范化 `PATH` 破坏 nvm / npm 同级 `bin/node`；强制 `0700` 误杀标准 `0755` 系统目录与 Homebrew 的 `/opt/homebrew/bin`（`0775 admin`，本机没装但其他用户在用）；未建进程组就 `kill(-pid, ...)`。
 ```
 
 ---

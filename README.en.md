@@ -30,6 +30,7 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 - **See at a glance what needs attention.** Colour depends only on the remaining percentage, in five steps: no colour at 50% or more, a yellow number below 50%, a yellow tile below 30%, a red tile below 10%, and an hourglass with the time until recovery at 0% (to the minute, e.g. `2h28m`, in the menu bar and mini card too). Each tile follows only its own quota. Old data after a failed refresh gets a grey dashed border.
 - **Minimal text.** Only the `5小时 | 每周` (5-hour | weekly) column labels and `Codex` / `Claude` / `Agy`. The update time and refresh button appear on hover; the plan is in the tooltip.
 - **Two card styles** (menu 「卡片样式」): standard, or a tiny vertical mini card with only icons and numbers. The card follows the system light/dark appearance and can sit on the desktop or float above windows.
+- **One click to sign in to Claude again.** When your Claude login ends, click 「登录」 (Sign in) on the widget, the Claude icon, or the error row in the menu bar menu. The browser opens, and your quota refreshes once you finish. Hover to see whether the login reached its time limit or stopped working early. For Codex and Antigravity, a click copies the sign-in command.
 - **Menu bar strip**: each service's icon with its 5-hour/weekly numbers, e.g. `92/28`, coloured by the same five steps.
 - **Low power use.** The timers adapt to what's shown, stop while the screen is locked or the Mac sleeps, and refresh after wake. The app refreshes once on its own after a quota resets.
 
@@ -72,7 +73,7 @@ If a native binary lives elsewhere (for example MacPorts' `/opt/local/bin`), sym
 
 ### Where the menu is
 
-Click the quota strip in the menu bar, right-click the widget, or hover over the widget and click the 「···」 that appears at its top right. All three open the same menu. The labels are in Chinese:
+Click the quota strip in the menu bar, right-click the widget, or hover over the standard card and click the 「···」 that appears at its top right (the mini card has no such button). All of them open the same menu. The labels are in Chinese:
 
 | Menu item | Meaning |
 |---|---|
@@ -118,7 +119,7 @@ If you installed from Releases, run `/Applications/ACC用量监测.app/Contents/
 - **No credentials are read**, the Keychain is never touched, and you never enter accounts, cookies or keys. This holds since v1.3.0; earlier versions read Claude's credentials directly (see the [CHANGELOG](CHANGELOG.md)).
 - The CLIs get only an allow-listed set of environment variables (such as `HOME`, `PATH` and proxy settings). Other variables in your shell, such as API keys, are not passed on.
 - Local data, none of it account information:
-  - a quota cache and a single-instance lock file in the app's folder under `~/Library/Application Support/`, readable by your user only;
+  - a quota cache (including the plan name and the date your Claude login ends, which is used only to explain why a login stopped working) and a single-instance lock file, in the app's folder under `~/Library/Application Support/`, readable by your user only;
   - UI settings (enabled services, refresh interval, window level and position) in the system preferences;
   - an empty private temporary folder used when querying Claude.
 - Sensitive values in system logs are marked private. Error messages are redacted before display: e-mail addresses, user names in paths and tokens are removed.
@@ -129,7 +130,7 @@ Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### About the AI-collaboration documents
 
-This project was built and is maintained by a non-technical product owner working with AI coding assistants. `AGENTS.md`, `CLAUDE.md` and the playbooks, audit templates and backlog under `docs/` are working rules written for those assistants. Codex, Claude Code and Antigravity load them automatically. They are in Chinese. Users and contributors don't need to read them. If you develop with an AI assistant yourself, they make it follow this project's build, test and security rules.
+This project was built and is maintained by a non-technical product owner working with AI coding assistants. `AGENTS.md`, `CLAUDE.md` and the playbooks, audit templates and backlog under `docs/` are working rules written for those assistants. Codex and Antigravity load `AGENTS.md` automatically, and Claude Code loads `CLAUDE.md`; the files under `docs/` are read when needed. They are all in Chinese. Users and contributors don't need to read them. If you develop with an AI assistant yourself, they make it follow this project's build, test and security rules.
 
 ## License and disclaimer
 

@@ -23,6 +23,7 @@
 - 功能开发：`feat/<简短名称>`（如 `feat/cursor-provider`）
 - 缺陷修复：`fix/<简短名称>`（如 `fix/countdown-truncation`）
 - 性能优化：`perf/<简短名称>`（如 `perf/idle-wakeups`）
+- 只改文档：`docs/<简短名称>`（如 `docs/review-fixes`）
 
 ### 提交信息（Conventional Commits）
 ```text
@@ -46,7 +47,7 @@ git checkout -b feat/<feature-name>
 ```
 
 ### 第 2 步：小步实现并随时验证
-- 编码完成后运行打包脚本（自动执行全部 Swift Testing 单元测试 + Release 构建 + 代码签名校验）：
+- 编码完成后运行一键验收脚本：
 ```bash
 TMPDIR=/tmp ./scripts/acceptance.sh   # 单测 + 编译签名 + --probe + 重启小组件 + 崩溃日志检查
 ```
@@ -64,9 +65,9 @@ TMPDIR=/tmp ./scripts/acceptance.sh   # 单测 + 编译签名 + --probe + 重启
    git checkout main
    git merge --no-ff feat/<feature-name>
    ```
-2. 在 `CHANGELOG.md` 中将 `## [Unreleased]` 下的本轮条目归档为目标版本号（例如 `## [1.2.0] - YYYY-MM-DD`），并提交：
+2. 在 `CHANGELOG.md` 中将 `## [Unreleased]` 下的本轮条目归档为目标版本号（例如 `## [1.2.0] - YYYY-MM-DD`，`Known-Deferred` 留在 `[Unreleased]` 下）；同时在 [`docs/BACKLOG.md`](BACKLOG.md) 把已完成的需求填上版本号与日期、移入归档表，然后提交：
    ```bash
-   git add CHANGELOG.md README.md
+   git add CHANGELOG.md docs/BACKLOG.md README.md
    git commit -m "docs: 整理 v1.2.0 更新日志"
    ```
 

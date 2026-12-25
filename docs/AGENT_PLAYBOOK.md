@@ -39,7 +39,7 @@
 | `Sources/ACCUsageMonitorCore/AppMenuModel.swift` | 菜单栏与小组件**共用的菜单清单**（条目、顺序、文案、勾选与可用状态只在此定义一次，`F-11`） |
 | `Sources/ACCUsageMonitorCore/ProviderRegistry.swift` | 内置数据源唯一登记处（应用与 `--probe` 共用同一份服务列表与顺序，`V-08`） |
 | `Sources/ACCUsageMonitorCore/WindowGeometry.swift` | 纯函数多屏可见区域夹取与右上角默认停靠计算 |
-| `Sources/ACCUsageMonitor/main.swift` | `SingleInstanceGuard`（`O_EXLOCK|O_CLOEXEC`）、`AppDelegate`、四态休眠/锁屏/唤醒重试、菜单栏项 |
+| `Sources/ACCUsageMonitor/main.swift` | `SingleInstanceGuard`（`O_EXLOCK` + `O_CLOEXEC`）、`AppDelegate`、四态休眠/锁屏/唤醒重试、菜单栏项 |
 | `Sources/ACCUsageMonitor/DesktopWindow.swift` | `DesktopWidgetWindow`（borderless 非激活面板、5pt 显式拖拽、右缘贴靠锚点守卫）与 `WidgetUIState` |
 | `Sources/ACCUsageMonitor/WidgetView.swift` | C1 macOS Liquid Glass 标准 / 极简卡片（**严禁 `@State`**、零 `GeometryReader`，固定列宽见 `CardMetrics`） |
 | `Sources/ACCUsageMonitor/ProviderMarks.swift` | 三家自绘矢量图标（小组件 SwiftUI 形状 + 菜单栏横条 `MenuBarStripRenderer`） |
@@ -48,7 +48,7 @@
 | `Sources/ACCUsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
 | `scripts/render_screenshots.sh` | 重新生成说明书截图 `docs/images/widget-snapshot-{light,dark}.png`：用应用自己的视图代码 + 演示数据在屏幕外渲染深浅两张（`BL-028`）；改动卡片、极简卡片或菜单栏横条外观后运行一次并肉眼核对。随后由 `scripts/render_social_preview.swift` 合成 GitHub 社交预览图 `docs/images/social-preview.png`（`BL-029`）；这张图有变化时，提醒用户在 GitHub 网页 Settings → General → Social preview 重新上传（没有命令行接口） |
 | `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用；先画 `.iconset` 再交给系统 `iconutil` 封装。改图标后用 `--png docs/images/app-icon.png 256` 同步说明书顶部图标） |
-| `Tests/ACCUsageMonitorCoreTests/` | Swift Testing 单元测试：`ACCUsageMonitorCoreTests.swift`（示例回归，含真实子进程、脱敏与历次审计回归）+ 三个属性测试文件（见 `docs/PROPERTY_TESTS.md`）；测试数量以 `build_app.sh` 输出为准 |
+| `Tests/ACCUsageMonitorCoreTests/` | Swift Testing 单元测试：`ACCUsageMonitorCoreTests.swift`（示例回归，含真实子进程、脱敏与历次审计回归）+ `SignInTests.swift`（点击登录与失效原因，`BL-033`）+ 三个属性测试文件与工具 `PropertyTesting.swift`（见 `docs/PROPERTY_TESTS.md`）；测试数量以 `build_app.sh` 输出为准 |
 
 ### 已确认的产品与 UI 设计约束（用户逐条拍板，迭代时不要回退）
 > 这一节是 UI 约定的唯一完整版本；`AGENTS.md` 只放指向这里的一句话。有意改动某条约定时（对应某个 `BL-XXX`），验收后同步改这里与 `README.md`。
@@ -68,7 +68,7 @@
 ### 本机环境实情与性能基线（防后续误修）
 - **命令行安装位置**（2026-12-24 换电脑后核对）：本机没有 Homebrew，`claude`、`codex`、`agy` 都在 `~/.local/bin`；其中 `claude` 与 `codex` 是软链，分别指向 `~/.local/share/claude/versions/` 与 `~/.codex/packages/standalone/` 下的实际版本。
 - **目录权限兼容（为其他用户保留，本机测不到）**：Homebrew 的 `/opt/homebrew/bin` 为 `0775`（`admin` 组 gid=80），旧电脑和不少用户的 `codex` 与 `agy` 由它安装（Caskroom 软链）。路径安全校验不能强制要求 `0700` 或拒绝 `gid == 80`（wheel/admin），否则会误杀 Homebrew 装的命令行。
-- **性能参照（`BL-020` 实测，`BL-028` 复测）**：一次刷新约 7–9 秒，瓶颈在三家命令行本身（`agy` 7–9 秒、偶发 17–24 秒；`codex` 1.5–2.5 秒；`claude` 应用内 2.5–5 秒出完整答案（终端里 0.5–0.8 秒，差距原因未查明）、之后约 1 秒才退出，`BL-028` 起一小时内读过套餐就不再等它退出）。`--probe` 每行带耗时，可直接对比；**不要**给 Claude 设 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` / `DISABLE_TELEMETRY` 提速，那会让 `/usage` 只读本地旧快照（有回归断言）；空闲 2 分钟约 80 ms CPU、内存约 24 MB；零 `acceptsMouseMovedEvents`、零 `GeometryReader`。改动后若明显变差再排查。
+- **性能参照（`BL-020` 实测，`BL-028` 复测，均在 2026-12-24 换电脑之前的旧电脑上；本机当天 4 次 `--probe`：`codex` 1.4–1.9 秒、`claude` 1.8–2.9 秒、`agy` 5.6–6.8 秒）**：一次刷新约 7–9 秒，瓶颈在三家命令行本身（`agy` 7–9 秒、偶发 17–24 秒；`codex` 1.5–2.5 秒；`claude` 应用内 2.5–5 秒出完整答案（终端里 0.5–0.8 秒，差距原因未查明）、之后约 1 秒才退出，`BL-028` 起一小时内读过套餐就不再等它退出）。`--probe` 每行带耗时，可直接对比；**不要**给 Claude 设 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` / `DISABLE_TELEMETRY` 提速，那会让 `/usage` 只读本地旧快照（有回归断言）；空闲 2 分钟约 80 ms CPU、内存约 24 MB；零 `acceptsMouseMovedEvents`、零 `GeometryReader`。改动后若明显变差再排查。
 - **`v1.3.2` 起时钟节奏变化（有意为之，非回退）**：`BL-016` 让小组件显示相对更新时间（`BL-019` 去掉底栏后改在悬停时显示于「每周」标题右侧），只要小组件可见或菜单栏显示额度（后者 `BL-024` 起，菜单栏倒计时与悬停说明随时钟更新）且有数据，`clockTimer` 就按数据新旧保持 60s（1 小时内）/ 600s 唤醒；仅在无数据或无服务启用时为 0 次唤醒。另有一个一次性重置补刷新定时器（`F-08`），只在自动刷新活跃时存在。
 
 - **`v1.5.0` 复盘教训（防同类回归）**：
@@ -147,11 +147,14 @@
 6. **同步到公开仓库（仅当用户明确说“发布到 GitHub”/“同步到 GitHub”时）**：公开仓库 [kooleelee/acc-usage-monitor](https://github.com/kooleelee/acc-usage-monitor) 只包含「当前代码快照」提交，**不能**把本地仓库加为它的远端、推送本地 `main` 或旧标签（`v1.1.0`、`v1.2.0` 的历史含已删除的读取 Claude 凭证代码，见 `BL-009`）。做法：
    ```bash
    # 在会话临时目录里操作；需要 gh 且已登录 kooleelee。先用 gh auth status 确认：
-   # 本机（2026-12-24 换电脑后）尚未安装 gh，首次发布前先安装，再请用户本人完成登录
+   # 本机已装在 ~/.local/bin/gh（2026-12-24）；登录失效时由用户本人在浏览器授权，AI 可在后台运行
+   # gh auth login -h github.com -p https --web 并把一次性验证码告诉用户
    gh repo clone kooleelee/acc-usage-monitor <tmp>/public && cd <tmp>/public
    git rm -rq . && git -C <本仓库> archive vX.Y.Z | tar -x -C .
    git add -A && git -c user.name=koolee -c user.email=32923434+kooleelee@users.noreply.github.com commit -m "release: vX.Y.Z"
-   git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin main vX.Y.Z
+   git tag -a vX.Y.Z -m "vX.Y.Z"
+   # 本机没有把 gh 设成 Git 的全局登录方式，推送时临时指定
+   git -c credential.helper= -c credential.helper='!gh auth git-credential' push --atomic origin main vX.Y.Z
    gh release create vX.Y.Z <本仓库>/dist/ACCUsageMonitor-vX.Y.Z-macOS-arm64.zip --repo kooleelee/acc-usage-monitor --title vX.Y.Z --notes-file <按下面写法写的发版说明>
    ```
    推送前先扫描快照：不得含密钥、真实邮箱或本机路径（`/Users/<真实用户名>`）。提交作者只用 GitHub 的 noreply 邮箱。

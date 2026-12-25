@@ -28,7 +28,7 @@
 - **安全问题请不要公开提 Issue**，请使用仓库的私密漏洞报告（GitHub「Security → Report a vulnerability」）。
 
 ### 使用 AI 助手开发
-仓库里的 `AGENTS.md`、`CLAUDE.md` 和 `docs/` 是给 AI 编程助手看的工作规则，会被 Codex、Claude Code、Antigravity 自动读取。你用 AI 助手参与开发时，它会遵守这些规则；不用 AI 助手的话，可以忽略它们。
+仓库里的 `AGENTS.md`、`CLAUDE.md` 和 `docs/` 是给 AI 编程助手看的工作规则：Codex、Antigravity 会自动读取 `AGENTS.md`，Claude Code 会自动读取 `CLAUDE.md`，`docs/` 里的文件由助手按需查阅。你用 AI 助手参与开发时，它会遵守这些规则；不用 AI 助手的话，可以忽略它们。
 
 ## English
 
@@ -61,4 +61,4 @@ Thanks for helping improve ACC Usage Monitor! Please keep the following in mind.
 - **Please don't report security issues publicly.** Use the repository's private vulnerability reporting instead (GitHub → Security → Report a vulnerability).
 
 ### Working with AI assistants
-`AGENTS.md`, `CLAUDE.md` and `docs/` are working rules for AI coding assistants, and Codex, Claude Code and Antigravity load them automatically. If you develop with one of these assistants, it will follow them. If you don't, you can ignore those files.
+`AGENTS.md`, `CLAUDE.md` and `docs/` are working rules for AI coding assistants. Codex and Antigravity load `AGENTS.md` automatically, Claude Code loads `CLAUDE.md`, and the files under `docs/` are read when needed. If you develop with one of these assistants, it will follow them. If you don't, you can ignore those files.

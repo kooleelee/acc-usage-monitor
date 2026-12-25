@@ -1,7 +1,7 @@
 # 属性测试与不变量清单（BL-020 / BL-025）
 
 > 本文档记录两件事：**历史上修过的每个缺陷现在由哪个测试守护**，以及**代码里隐含的规则（不变量）逐条是怎么验证的**。
-> 测试代码在 `Tests/ACCUsageMonitorCoreTests/` 下的 `PropertyTesting.swift`（工具）、`TextAndFormattingPropertyTests.swift`、`ParserPropertyTests.swift`、`StatePropertyTests.swift`。
+> 测试代码在 `Tests/ACCUsageMonitorCoreTests/` 下的 `PropertyTesting.swift`（工具）、`TextAndFormattingPropertyTests.swift`、`ParserPropertyTests.swift`、`StatePropertyTests.swift`；示例测试在 `ACCUsageMonitorCoreTests.swift` 与 `SignInTests.swift`（`BL-033`）。
 
 ## 一、三种测试是什么意思
 
@@ -94,7 +94,7 @@
 
 ## 四、历史缺陷 → 测试对照表
 
-**统计**：更新日志与测试中出现过的缺陷编号约 120 个（不含纯新功能）。其中 **56 个**已由属性测试或穷举证明守护（下表 A）；**23 个**涉及真实子进程、文件权限或定时器，保留原有示例测试（B，随机化会让单测变慢且不稳定）；**12 个**对应的代码已在 `BL-015` 中删除（C）；**19 个**是界面观感或系统行为，本机没有界面自动化工具，只能截图人工核对（D）；其余为文档 / 发布流程（E）或已登记延后项（F）。
+**统计**（截至 `v1.5.7`，之后的见 B 节末尾的表）：更新日志与测试中出现过的缺陷编号约 120 个（不含纯新功能）。其中 **56 个**已由属性测试或穷举证明守护（下表 A）；**23 个**涉及真实子进程、文件权限或定时器，保留原有示例测试（B，随机化会让单测变慢且不稳定）；**12 个**对应的代码已在 `BL-015` 中删除（C）；**19 个**是界面观感或系统行为，本机没有界面自动化工具，只能截图人工核对（D）；其余为文档 / 发布流程（E）或已登记延后项（F）。
 
 ### A. 已由属性测试 / 穷举证明守护
 
@@ -139,6 +139,20 @@
 ### B. 保留示例测试（真实子进程 / 文件权限 / 定时器）
 
 `R2-01`、`R2-03`、`R3-08`、`R4-04`、`R4-05`、`R4-06`、`R4-15`、`R4-17`、`QUAL-3`、`C-06`（子进程回收、超时、取消、开机时长时钟）；`R3-03`、`R3-05`、`R3-10`、`R4-09`、`F-09`、`SEC-4`（目录权限、软链、规范路径、工作目录）；`F-08`、`C-04`、`F-12`、`NEW-1`、`ARCH-2`、`V-08`、`PC-03`（重置后补刷、缓存迁移、测试临时文件、应用 ID 一致、服务登记表、Claude 取消异常统一）。这些都在 `ACCUsageMonitorCoreTests.swift` 中，测试标题带有对应编号。
+
+`v1.5.8` 起新增的缺陷与功能同样由示例测试守护（除注明外都在 `ACCUsageMonitorCoreTests.swift`）：
+
+| 编号 | 守护的行为 | 测试（测试标题开头） |
+|---|---|---|
+| `B26-A01` | Codex 未登录 / 只用 API Key 登录算登录问题，代理 407 不算 | `BL-026 regression: Codex rate-limit auth errors…` |
+| `B26-A03`（已修部分） | Rust `Some("…")` 写法的具名密钥也打码 | `BL-026 regression: Rust Debug…` |
+| `B26-B01` | 被休眠 / 锁屏取消的重置补刷恢复后再执行一次 | `BL-026: a reset's extra refresh cancelled…` |
+| `B26-B02`、`RR-01` | 唤醒 / 解锁后按数据新旧安排下一次自动刷新 | `BL-026: after wake / unlock…` |
+| `BL-027` | `/usage` 带进度分段时仍能识别重置时间 | `BL-027 usage lines…` |
+| `BL-031` `P1-01`…`P1-04` | 停用后不启新进程、保留失败提示、保留重置补刷、`--probe` 只读旧设置 | `BL-031 P1-01`…`BL-031 P1-04` |
+| `BL-031` `P2-01`…`P2-03` | 零服务不算验收通过、无关日志不遮蔽 Claude 结果、Antigravity 长日志统一分类 | `BL-031 P2-01`…`BL-031 P2-03` |
+| `BL-032` | 满额但窗口已开始时保留重置倒计时 | 属性测试 `NaN/Inf clamp, BL-010, BL-032, F-05…`（见 INV-QUOTA） |
+| `BL-033` | 点击登录的等待 / 重来 / 失败 / 停用 / 超时，失效原因推断，到期日写入缓存 | `SignInTests.swift` 整个文件（9 项） |
 
 ### C. 对应代码已删除（BL-015 改用官方命令行后不再读取凭证）
 
