@@ -163,6 +163,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onCopyLoginCommand: { [weak self] id, command in
                 self?.copyLoginCommandToPasteboard(for: id, command: command)
             },
+            onSignIn: { [weak self] id in
+                self?.handleSignIn(id)
+            },
             onContentSizeChanged: { [weak self] size in
                 DispatchQueue.main.async {
                     self?.widgetWindow?.updateContentSize(size)
@@ -198,6 +201,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // menu bar countdown and「X分钟前」match the widget instead of lagging up to one refresh interval.
         store.onClockTick = { [weak self] in
             self?.updateStatusItemAppearance()
+        }
+        store.onSignInFailed = { [weak self] id in
+            // 展开原因条：里面有「登录」和「复制登录命令」两个后备（没有旧数据时本来就显示）。
+            self?.uiState.expandedErrorProviderID = id
         }
         store.onProviderRefreshCompleted = { [weak self] id, error in
             self?.handleProviderRefreshCompleted(id: id, error: error)
@@ -608,6 +615,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 if let err = st.status.error {
+                    if store.canSignIn(id, for: err) {
+                        // BL-033：登录失效时这一行可以点，直接打开浏览器登录。
+                        let waiting = store.signInPhases[id] == .waiting
+                        let title = "  ⚠ \(err.loginStateTitle)，\(waiting ? "正在等待浏览器登录…" : "点此登录")"
+                        let signInItem = NSMenuItem(title: title, action: #selector(signInFromMenu(_:)), keyEquivalent: "")
+                        signInItem.target = self
+                        signInItem.representedObject = id.rawValue
+                        signInItem.toolTip = err.signInHelp(phase: store.signInPhases[id])
+                        items.append(signInItem)
+                        continue
+                    }
                     let errItem = NSMenuItem(title: "  ⚠ \(err.menuSummary)", action: nil, keyEquivalent: "")
                     if err.menuSummary != err.messageWithProviderName {
                         errItem.toolTip = err.messageWithProviderName
@@ -760,6 +778,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if store.state(for: id).isRefreshing {
             manualRefreshProviders.insert(id)
         }
+    }
+
+    private func handleSignIn(_ id: ProviderID) {
+        reconcileEnvironmentFromSystemTruth()
+        pendingWakeRetryProviders.remove(id)
+        perProviderWakeRetryTasks.removeValue(forKey: id)?.cancel()
+        if uiState.expandedErrorProviderID == id {
+            uiState.expandedErrorProviderID = nil
+        }
+        store.signIn(id)
+    }
+
+    @objc private func signInFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let id = ProviderID(rawValue: raw) else { return }
+        handleSignIn(id)
     }
 
     private func copyLoginCommandToPasteboard(for id: ProviderID, command: String) {

@@ -112,7 +112,7 @@ If you installed from Releases, run `/Applications/ACC用量监测.app/Contents/
 
 - **The app itself makes no network requests.** It collects and uploads nothing and has no analytics. All quota data comes from the official CLIs already signed in on your Mac:
   - Codex: `codex app-server --stdio`, calling only the rate-limit read.
-  - Claude Code: `claude -p "/usage"` (a local command that costs no tokens; if a Claude Code version ever hands it to the model instead, the app pauses automatic queries as soon as it notices, so at most one query is spent) and `claude auth status --json` (only the sign-in state and plan are parsed; e-mail and other fields are neither parsed nor stored).
+  - Claude Code: `claude -p "/usage"` (a local command that costs no tokens; if a Claude Code version ever hands it to the model instead, the app pauses automatic queries as soon as it notices, so at most one query is spent) and `claude auth status --json` (only the sign-in state and plan are parsed; e-mail and other fields are neither parsed nor stored). When the login has ended, `claude auth login` runs only if you click to sign in; it opens the browser and stores the login itself.
   - Antigravity: `agy usage --json`.
 - Those CLIs contact their own official servers as they normally do. The app doesn't change that, except that it turns off Claude Code's error reporting and auto-update, and Antigravity's auto-update, for its own queries.
 - **No credentials are read**, the Keychain is never touched, and you never enter accounts, cookies or keys. This holds since v1.3.0; earlier versions read Claude's credentials directly (see the [CHANGELOG](CHANGELOG.md)).

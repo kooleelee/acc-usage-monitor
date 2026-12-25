@@ -96,7 +96,7 @@ open dist/ACC用量监测.app
 
 - **本应用自己不联网**，不收集、不上传任何数据，也没有统计或埋点。额度数据全部来自你本机已登录的官方命令行：
   - Codex：`codex app-server --stdio`（只调用读取额度的接口）
-  - Claude Code：`claude -p "/usage"`（本地命令，不消耗 token；如果某个 Claude Code 版本改成交给模型回答，应用会在发现后立即暂停自动查询，此时最多消耗一次）与 `claude auth status --json`（只解析登录状态和套餐，邮箱等字段不解析、不记录）
+  - Claude Code：`claude -p "/usage"`（本地命令，不消耗 token；如果某个 Claude Code 版本改成交给模型回答，应用会在发现后立即暂停自动查询，此时最多消耗一次）与 `claude auth status --json`（只解析登录状态和套餐，邮箱等字段不解析、不记录）；登录失效时，只有你点击登录才会运行 `claude auth login`，由它打开浏览器完成登录
   - Antigravity：`agy usage --json`
 - 这些命令行工具会像平时一样连接各自的官方服务器；本应用不改变它们的联网行为，只在查询时关闭 Claude Code 的错误报告与自动更新，以及 Antigravity 的自动更新。
 - **不读取任何登录凭证**，不访问钥匙串，不需要填写账号、Cookie 或密钥（自 v1.3.0 起；更早的版本曾直接读取 Claude 凭证，详见 [CHANGELOG](CHANGELOG.md)）。

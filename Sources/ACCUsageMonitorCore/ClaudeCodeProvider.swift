@@ -23,6 +23,8 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         "--tools", ""
     ]
     static let authStatusArguments = ["auth", "status", "--json"]
+    /// Opens the browser by itself and waits for its callback; works without a terminal (verified on 2.1.358, BL-033).
+    static let signInArguments = ["auth", "login"]
     /// Background runs never send error reports or self-update; verified not to affect live `/usage` data.
     static let quietEnvironment = ["DISABLE_ERROR_REPORTING": "1", "DISABLE_AUTOUPDATER": "1"]
     static let maxUsageOutputBytes = 262_144 // 256 KB
@@ -40,8 +42,6 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         options: [.caseInsensitive]
     )
     static let maxUsageLineLength = 512
-    /// Claude Code's sign-in has a hard end date; the CLI warns from 3 days before `credential_expires_at`.
-    static let loginExpiryWarningWindow: TimeInterval = 3 * 24 * 3600
     /// The `resets <when>` segment anywhere after `% used`: 2.1.345+ inserts a progress segment first
     /// (`· 6m of 5h · resets …`, `· day 5 of 7 · resets …`, BL-027). The value stops at the next `·`/`•`/`|` segment;
     /// hyphens are allowed inside it (time zones such as `America/Port-au-Prince`).
@@ -81,6 +81,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
 
     private let timeoutSeconds: TimeInterval
     private let authTimeoutSeconds: TimeInterval
+    private let signInTimeoutSeconds: TimeInterval
     private let customExecutablePath: String?
     private let allowTempExecutableForTesting: Bool
     private let testSourceEnv: [String: String]?
@@ -92,6 +93,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     public init(timeoutSeconds: TimeInterval = 30, customExecutablePath: String? = nil) {
         self.timeoutSeconds = timeoutSeconds
         self.authTimeoutSeconds = 10
+        self.signInTimeoutSeconds = 300
         self.customExecutablePath = customExecutablePath
         self.allowTempExecutableForTesting = false
         self.testSourceEnv = nil
@@ -101,12 +103,14 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     init(
         timeoutSeconds: TimeInterval = 30,
         authTimeoutSeconds: TimeInterval = 10,
+        signInTimeoutSeconds: TimeInterval = 300,
         testExecutablePath: String,
         testSourceEnv: [String: String]? = nil,
         authReuseSeconds: TimeInterval = 3600
     ) {
         self.timeoutSeconds = timeoutSeconds
         self.authTimeoutSeconds = authTimeoutSeconds
+        self.signInTimeoutSeconds = signInTimeoutSeconds
         self.authReuseSeconds = authReuseSeconds
         self.customExecutablePath = testExecutablePath
         self.allowTempExecutableForTesting = true
@@ -170,6 +174,57 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         return snapshot
     }
 
+    public var supportsSignIn: Bool { true }
+
+    /// Runs `claude auth login`: Claude Code opens the browser page, receives the answer and stores the login itself.
+    /// This app only waits for it to exit. The caller holds back `fetch()` meanwhile; a `/usage` run that is still
+    /// finishing is waited for, so two claude processes never write the login at the same time. Cancelling (or the
+    /// timeout, e.g. the page was closed) stops the waiting process and leaves the previous login as it was.
+    public func signIn() async throws {
+        if let running = runState.withLock({ $0.inFlight }) { _ = await running.result }
+        if let previous = runState.withLock({ $0.tail }) { await previous.value }
+        if Task.isCancelled { throw ProviderError.from(.cancelled, provider: .claudeCode) }
+
+        let resolved = try resolveExecutable()
+        let result: ProcessResult
+        do {
+            result = try await ProcessRunner.runOneShot(
+                executablePath: resolved.executablePath,
+                arguments: Self.signInArguments,
+                environment: childEnvironment(for: resolved),
+                timeoutSeconds: signInTimeoutSeconds,
+                maxStdoutBytes: Self.maxAuthOutputBytes,
+                currentDirectoryPath: Self.preparedWorkingDirectory() ?? "/"
+            )
+        } catch ProcessRunnerError.timeout {
+            throw ProviderError(provider: .claudeCode, kind: .timeout, userMessage: "等了太久没有完成登录")
+        } catch let err as ProcessRunnerError {
+            throw ProviderError.from(err, provider: .claudeCode)
+        }
+        guard result.exitCode == 0 else {
+            // stdout holds the sign-in link, so only stderr is kept as the detail.
+            let detail = result.safeStderrText
+            throw ProviderError(
+                provider: .claudeCode,
+                kind: .processFailed,
+                userMessage: "登录没有完成",
+                diagnosticDetail: detail.isEmpty ? nil : detail
+            )
+        }
+        // The new login may be another account: read its plan again.
+        runState.withLock { s in
+            s.lastAuth = nil
+            s.lastAuthAt = nil
+        }
+    }
+
+    private func childEnvironment(for resolved: ResolvedExecutable) -> [String: String] {
+        CLIEnvironment.whitelistedEnvironment(
+            sourceEnv: testSourceEnv ?? ProcessInfo.processInfo.environment,
+            extraSafePathDirs: resolved.extraSafePathDirs
+        ).merging(Self.quietEnvironment) { _, quiet in quiet }
+    }
+
     /// Resolves `gate` with the snapshot when `stdout` already holds a clean quota answer (BL-028).
     private static func offerEarlyAnswer(_ stdout: Data, authStatus: ClaudeAuthStatus, to gate: EarlyAnswerGate) {
         guard !gate.isResolved,
@@ -208,10 +263,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         }
         try abortIfNoWaiters(generation: generation)
         let resolved = try resolveExecutable()
-        let environment = CLIEnvironment.whitelistedEnvironment(
-            sourceEnv: testSourceEnv ?? ProcessInfo.processInfo.environment,
-            extraSafePathDirs: resolved.extraSafePathDirs
-        ).merging(Self.quietEnvironment) { _, quiet in quiet }
+        let environment = childEnvironment(for: resolved)
         // Fail closed to `/` rather than inheriting the caller's cwd (e.g. a project dir when `--probe` runs in a shell).
         let workingDirectory = Self.preparedWorkingDirectory() ?? "/"
 
@@ -401,16 +453,20 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         if exitCode == 0, let dto, dto.isError != true, !loginEnded {
             let parsed = parseUsageText(text, now: now)
             if !parsed.windows.isEmpty {
-                return buildSnapshot(parsed, authStatus: authStatus, now: now)
+                return buildSnapshot(parsed, authStatus: authStatus, now: now, loginExpiresAt: loginExpiresAt)
             }
         }
+
+        let endReason = text.lowercased().contains("reached its time limit")
+            ? LoginEndReason.timeLimit
+            : LoginEndReason.infer(expectedEnd: loginExpiresAt, now: now)
 
         if authStatus?.loggedIn == false {
             throw ProviderError(
                 provider: .claudeCode,
                 kind: .authRequired,
                 userMessage: "Claude Code 未登录，请在终端运行 \(ProviderID.claudeCode.loginHint) 登录"
-            )
+            ).addingLoginEndReason(endReason)
         }
 
         let stderrText = BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
@@ -426,13 +482,13 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         let noUsageData = exitCode == 0 && dto != nil && dto?.isError != true && !hasUsedPercent(text)
         let lowerText = text.lowercased()
         let mentionsLogin = lowerText.contains("/login") || lowerText.contains("auth login")
-        let inExpiryWindow = loginExpiresAt.map { now >= $0.addingTimeInterval(-loginExpiryWarningWindow) } ?? false
+        let inExpiryWindow = loginExpiresAt.map { now >= $0.addingTimeInterval(-LoginEndReason.endDateUncertainty) } ?? false
         if loginEnded || (noUsageData && (mentionsLogin || inExpiryWindow)) {
             throw ProviderError(
                 provider: .claudeCode,
                 kind: .authRequired,
                 userMessage: "Claude Code 登录已到期，请在终端运行 \(ProviderID.claudeCode.loginHint) 重新登录"
-            )
+            ).addingLoginEndReason(endReason)
         }
 
         if exitCode == 0, let dto, dto.isError != true {
@@ -458,6 +514,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             detail = "claude 退出码 \(exitCode)"
         }
         throw ProviderError.classifyFailure(provider: .claudeCode, rawDetail: detail, exitCode: exitCode)
+            .addingLoginEndReason(endReason)
     }
 
     struct ParsedUsageText: Equatable {
@@ -649,7 +706,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         return wallClock(year: ty, month: tm, day: td)
     }
 
-    private static func buildSnapshot(_ parsed: ParsedUsageText, authStatus: ClaudeAuthStatus?, now: Date) -> ProviderSnapshot {
+    private static func buildSnapshot(_ parsed: ParsedUsageText, authStatus: ClaudeAuthStatus?, now: Date, loginExpiresAt: Date?) -> ProviderSnapshot {
         var badges: [ProviderBadge] = []
         if let plan = QuotaFormatter.formatPlanBadge(authStatus?.subscriptionType) {
             badges.append(
@@ -678,7 +735,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             shortTitle: "Claude",
             windows: parsed.windows
         )
-        return ProviderSnapshot(providerID: .claudeCode, badges: badges, groups: [group], fetchedAt: now)
+        return ProviderSnapshot(providerID: .claudeCode, badges: badges, groups: [group], fetchedAt: now, loginExpiresAt: loginExpiresAt)
     }
 
     static func formatRateLimitTierBadge(_ rawTier: String?) -> ProviderBadge? {

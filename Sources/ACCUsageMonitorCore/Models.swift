@@ -49,9 +49,17 @@ public protocol UsageProvider: Sendable {
     /// Upgrades a snapshot restored from the on-disk cache to the current format: returns it (possibly rewritten),
     /// or nil to drop it. Each provider owns its own legacy-format cleanup (F-12).
     func migrateCachedSnapshot(_ snapshot: ProviderSnapshot) -> ProviderSnapshot?
+    /// Whether `signIn()` works without a terminal; the UI then signs in on click instead of copying the command.
+    var supportsSignIn: Bool { get }
+    /// Runs the CLI's own browser sign-in and returns once it finished. Never sees any credential (BL-033).
+    func signIn() async throws
 }
 
 public extension UsageProvider {
+    var supportsSignIn: Bool { false }
+    func signIn() async throws {
+        throw ProviderError(provider: id, kind: .processFailed, userMessage: "请在终端运行 \(id.loginHint) 登录")
+    }
     func prepareForManualRetry() {}
     func migrateCachedSnapshot(_ snapshot: ProviderSnapshot) -> ProviderSnapshot? { snapshot }
 }
@@ -305,17 +313,21 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
     public let badges: [ProviderBadge]
     public let groups: [QuotaGroup]
     public let fetchedAt: Date
+    /// When the CLI said this login ends. Kept (also in the cache) only to explain a later login failure (BL-033).
+    public let loginExpiresAt: Date?
 
     public init(
         providerID: ProviderID,
         badges: [ProviderBadge] = [],
         groups: [QuotaGroup],
-        fetchedAt: Date = Date()
+        fetchedAt: Date = Date(),
+        loginExpiresAt: Date? = nil
     ) {
         self.providerID = providerID
         self.badges = Array(badges.prefix(6))
         self.groups = Array(groups.prefix(Sanitizer.maxGroupsPerProvider))
         self.fetchedAt = fetchedAt
+        self.loginExpiresAt = loginExpiresAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -335,11 +347,13 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
             groups.append(try gArr.decode(QuotaGroup.self))
         }
         let fetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
-        self.init(providerID: providerID, badges: badges, groups: groups, fetchedAt: fetchedAt)
+        // Optional extra: a missing or unreadable value never costs the cached quota.
+        let loginExpiresAt = (try? c.decodeIfPresent(Date.self, forKey: .loginExpiresAt)) ?? nil
+        self.init(providerID: providerID, badges: badges, groups: groups, fetchedAt: fetchedAt, loginExpiresAt: loginExpiresAt)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case providerID, badges, groups, fetchedAt
+        case providerID, badges, groups, fetchedAt, loginExpiresAt
     }
 }
 
@@ -363,6 +377,8 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
     public let kind: ProviderErrorKind
     public let userMessage: String
     public let diagnosticDetail: String?
+    /// Why the login ended, when it can be told (only with `.authRequired`, BL-033).
+    public let loginEndReason: LoginEndReason?
 
     private static let http401Regex = try? NSRegularExpression(
         pattern: #"(?i)(\bhttp[^\s]{0,12}\s+401\b|\bstatus(?:\s*code)?\s*[:=]?\s*401\b|\b401\s+unauthorized\b)"#
@@ -380,6 +396,23 @@ public struct ProviderError: Error, LocalizedError, Equatable, Sendable {
         // constants, but sanitize it like diagnosticDetail so external text can never slip in later (SEC-B19-03).
         self.userMessage = Sanitizer.redactSensitiveInfo(userMessage, maxLength: 200)
         self.diagnosticDetail = diagnosticDetail.map { Sanitizer.redactSensitiveInfo($0, maxLength: 280) }
+        self.loginEndReason = nil
+    }
+
+    /// Rebuilds an existing error with a login end reason. `redactedDetail` comes from that error, so it is already
+    /// redacted and must not be redacted again (redaction is not idempotent, RR-SEC-02).
+    init(
+        provider: ProviderID,
+        kind: ProviderErrorKind,
+        userMessage: String,
+        redactedDetail: String?,
+        loginEndReason: LoginEndReason?
+    ) {
+        self.provider = provider
+        self.kind = kind
+        self.userMessage = Sanitizer.redactSensitiveInfo(userMessage, maxLength: 200)
+        self.diagnosticDetail = redactedDetail
+        self.loginEndReason = loginEndReason
     }
 
     /// Whether the UI should offer copying the provider's login command.

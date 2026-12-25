@@ -137,6 +137,8 @@ struct WidgetView: View {
     /// 共享菜单（F-11，与菜单栏下拉菜单同源）的统一动作入口。
     let onMenuAction: (AppMenuAction) -> Void
     let onCopyLoginCommand: (ProviderID, String) -> Void
+    /// 点一下直接登录（BL-033）：由官方命令行打开浏览器登录页。
+    let onSignIn: (ProviderID) -> Void
     let onContentSizeChanged: (CGSize) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -426,7 +428,43 @@ struct WidgetView: View {
         return parts.joined(separator: " · ")
     }
 
+    /// BL-033：有旧数据但登录失效时，整个「图标 + 名称 + ⚠」都能点，直接打开浏览器登录（单点一个小 ⚠ 太难点中）。
+    /// 登录失败过则退回原样：点 ⚠ 展开 / 收起，原因条里有登录与复制命令两个按钮。
+    @ViewBuilder
     private func nameCell(_ id: ProviderID, state: ProviderRuntimeState, hasDisplayableData: Bool) -> some View {
+        if hasDisplayableData, let error = state.status.error,
+           store.signInPhases[id]?.isFailed != true, let help = signInHelp(id, error: error)
+        {
+            Button {
+                onSignIn(id)
+            } label: {
+                nameCellContent(id) {
+                    nameCellSymbol(store.signInPhases[id] == .waiting ? "ellipsis.circle.fill" : "exclamationmark.triangle.fill")
+                }
+            }
+            .buttonStyle(.plain)
+            .help("\(providerHelp(id, state: state))\n显示的是旧数据。\n\(help)")
+            .accessibilityLabel("\(id.displayName) \(error.shortStatusTitle)，显示的是旧数据")
+            .accessibilityHint("打开浏览器登录")
+        } else {
+            nameCellContent(id) {
+                if hasDisplayableData, let error = state.status.error {
+                    cachedErrorToggleButton(providerID: id, error: error)
+                }
+            }
+            .help(providerHelp(id, state: state))
+        }
+    }
+
+    private func nameCellSymbol(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 9.5))
+            .foregroundStyle(warningTint)
+            .frame(width: 12, height: 20)
+            .contentShape(Rectangle())
+    }
+
+    private func nameCellContent(_ id: ProviderID, @ViewBuilder trailing: () -> some View) -> some View {
         HStack(spacing: 7) {
             ProviderMark(provider: id, size: 16)
 
@@ -438,15 +476,12 @@ struct WidgetView: View {
                     .minimumScaleFactor(0.85)
                     .layoutPriority(1)
 
-                if hasDisplayableData, let error = state.status.error {
-                    cachedErrorToggleButton(providerID: id, error: error)
-                }
+                trailing()
             }
             Spacer(minLength: 0)
         }
         .frame(width: CardMetrics.nameColumn, alignment: .leading)
         .contentShape(Rectangle())
-        .help(providerHelp(id, state: state))
     }
 
     private func subgroupNameCell(_ group: QuotaGroup) -> some View {
@@ -484,15 +519,30 @@ struct WidgetView: View {
         InlineErrorTile(
             providerName: id.displayName,
             error: error,
-            loginCommand: error.suggestsLoginCommand ? id.loginHint : nil,
+            signInHelp: signInHelp(id, error: error),
+            signInPhase: store.signInPhases[id],
+            loginCommand: copyableLoginCommand(id, error: error),
             isRetrying: isRetrying,
             copiedLoginFeedback: uiState.copiedLoginProviderID == id,
             width: CardMetrics.wideTileWidth,
             height: height,
             colorScheme: colorScheme,
+            onSignIn: { onSignIn(id) },
             onRetry: { onRefreshProvider(id) },
             onCopyLoginCommand: { cmd in onCopyLoginCommand(id, cmd) }
         )
+    }
+
+    /// 能点一下直接登录时的悬停说明（发生了什么、原因、点了会怎样）；不能时为 nil，沿用原来的复制 / 重试。
+    private func signInHelp(_ id: ProviderID, error: ProviderError) -> String? {
+        store.canSignIn(id, for: error) ? error.signInHelp(phase: store.signInPhases[id]) : nil
+    }
+
+    /// 能直接登录的服务只在登录失败后才给「复制登录命令」作后备，其余服务照旧。
+    private func copyableLoginCommand(_ id: ProviderID, error: ProviderError) -> String? {
+        guard error.suggestsLoginCommand else { return nil }
+        if store.canSignIn(id, for: error), store.signInPhases[id]?.isFailed != true { return nil }
+        return id.loginHint
     }
 
     private func errorTooltip(for error: ProviderError, actionHint: String? = nil) -> String {
@@ -514,11 +564,7 @@ struct WidgetView: View {
                 uiState.expandedErrorProviderID = isExpanded ? nil : providerID
             }
         } label: {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 9.5))
-                .foregroundStyle(warningTint)
-                .frame(width: 12, height: 20)
-                .contentShape(Rectangle())
+            nameCellSymbol("exclamationmark.triangle.fill")
         }
         .buttonStyle(.plain)
         .help(errorTooltip(for: error, actionHint: "显示的是旧数据。\(isExpanded ? "点击收起" : "点击展开原因与重试")"))
@@ -623,13 +669,20 @@ struct WidgetView: View {
         .frame(height: CardMetrics.miniRowHeight)
     }
 
-    /// 极简卡片里出错时点一下做什么：未登录复制登录命令，其余重试（正在重试时不重复发起）。
-    private func miniErrorAction(_ id: ProviderID, loginCommand: String?, isRetrying: Bool) {
-        if let loginCommand {
+    /// 极简卡片里出错时点一下做什么：能直接登录就登录，否则未登录复制登录命令，其余重试（正在重试时不重复发起）。
+    private func miniErrorAction(_ id: ProviderID, error: ProviderError, loginCommand: String?, isRetrying: Bool) {
+        if store.canSignIn(id, for: error) {
+            onSignIn(id)
+        } else if let loginCommand {
             onCopyLoginCommand(id, loginCommand)
         } else if !isRetrying {
             onRefreshProvider(id)
         }
+    }
+
+    private func miniAccessibilityHint(_ id: ProviderID, error: ProviderError) -> String {
+        if store.canSignIn(id, for: error) { return "打开浏览器登录" }
+        return error.suggestsLoginCommand ? "复制登录命令" : "重试刷新"
     }
 
     private func miniActionHint(loginCommand: String?, isRetrying: Bool) -> String {
@@ -638,7 +691,7 @@ struct WidgetView: View {
     }
 
     /// 极简卡片的服务图标。B19-MINI：有旧数据但刷新失败时，图标右下角挂一个小 ⚠（不占位置、不改布局），
-    /// 点图标即重试（未登录时复制登录命令），悬停说明写原因；其余情况悬停说明给出套餐与这家多久前更新。
+    /// 点图标即重试（未登录时直接登录，不支持的服务复制登录命令），悬停说明写原因；其余情况悬停说明给出套餐与这家多久前更新。
     @ViewBuilder
     private func miniMark(_ id: ProviderID, state: ProviderRuntimeState, hasDisplayableData: Bool) -> some View {
         let mark = ProviderMark(provider: id, size: CardMetrics.miniMark)
@@ -648,23 +701,23 @@ struct WidgetView: View {
             let age = QuotaFormatter.formatRelativeUpdated(snapshot.fetchedAt, now: store.now)
             let actionHint = miniActionHint(loginCommand: loginCommand, isRetrying: state.isRefreshing)
             Button {
-                miniErrorAction(id, loginCommand: loginCommand, isRetrying: state.isRefreshing)
+                miniErrorAction(id, error: error, loginCommand: loginCommand, isRetrying: state.isRefreshing)
             } label: {
                 mark
                     .overlay(alignment: .bottomTrailing) {
-                        MiniWarningBadge(copied: copied, tint: warningTint, colorScheme: colorScheme)
+                        MiniWarningBadge(copied: copied, waiting: store.signInPhases[id] == .waiting, tint: warningTint, colorScheme: colorScheme)
                             .opacity(state.isRefreshing ? 0.5 : 1)
                             .offset(x: 4, y: 3)
                     }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(providerHelp(id, state: state) + "\n" + errorTooltip(
-                for: error,
-                actionHint: "显示的是旧数据（\(age)），\(actionHint)"
+            .help(providerHelp(id, state: state) + "\n" + (
+                signInHelp(id, error: error).map { "显示的是旧数据（\(age)）\n\($0)" }
+                    ?? errorTooltip(for: error, actionHint: "显示的是旧数据（\(age)），\(actionHint)")
             ))
             .accessibilityLabel("\(id.displayName) \(error.shortStatusTitle)，显示的是旧数据")
-            .accessibilityHint(loginCommand != nil ? "复制登录命令" : "重试刷新")
+            .accessibilityHint(miniAccessibilityHint(id, error: error))
         } else {
             let status: String? = state.isRefreshing
                 ? "刷新中…"
@@ -674,14 +727,15 @@ struct WidgetView: View {
     }
 
     /// 极简卡片里没有数据时的异常：按原因显示不同小图标（与标准卡片异常条同一套），
-    /// 未登录点一下复制登录命令，其余点一下重试；完整原因在悬停说明里。
+    /// 未登录点一下直接登录（不支持的服务复制登录命令），其余点一下重试；完整原因在悬停说明里。
     private func miniErrorCell(_ id: ProviderID, error: ProviderError, isRetrying: Bool, width: CGFloat) -> some View {
         let loginCommand = error.suggestsLoginCommand ? id.loginHint : nil
         let copied = uiState.copiedLoginProviderID == id
+        let symbol = store.signInPhases[id] == .waiting ? "ellipsis.circle" : error.statusSymbolName
         return Button {
-            miniErrorAction(id, loginCommand: loginCommand, isRetrying: isRetrying)
+            miniErrorAction(id, error: error, loginCommand: loginCommand, isRetrying: isRetrying)
         } label: {
-            Image(systemName: copied ? "checkmark.circle.fill" : error.statusSymbolName)
+            Image(systemName: copied ? "checkmark.circle.fill" : symbol)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(copied ? Color.green : warningTint)
                 .frame(width: width, alignment: .leading)
@@ -689,9 +743,10 @@ struct WidgetView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(errorTooltip(for: error, actionHint: miniActionHint(loginCommand: loginCommand, isRetrying: isRetrying)))
+        .help(signInHelp(id, error: error)
+            ?? errorTooltip(for: error, actionHint: miniActionHint(loginCommand: loginCommand, isRetrying: isRetrying)))
         .accessibilityLabel("\(id.displayName) \(error.shortStatusTitle)")
-        .accessibilityHint(loginCommand != nil ? "复制登录命令" : "重试刷新")
+        .accessibilityHint(miniAccessibilityHint(id, error: error))
     }
 
     // MARK: - Context Menu (Shared by Right-Click & "···")
@@ -991,7 +1046,12 @@ private struct MiniQuotaCell: View {
 private extension ProviderError {
     var shortStatusTitle: String {
         switch kind {
-        case .authRequired: return "未登录"
+        case .authRequired:
+            switch loginEndReason {
+            case .timeLimit: return "已到期"
+            case .endedEarly: return "已失效"
+            case nil: return "未登录"
+            }
         case .cliNotFound: return "未安装"
         case .timeout: return "查询超时"
         case .networkFailure: return "网络异常"
@@ -1013,10 +1073,12 @@ private extension ProviderError {
     }
 }
 
-/// 极简卡片服务图标右下角的小角标（B19-MINI）：刷新失败、显示旧数据时是 ⚠，复制登录命令后短暂变成绿色对勾。
+/// 极简卡片服务图标右下角的小角标（B19-MINI）：刷新失败、显示旧数据时是 ⚠，等待浏览器登录时是 …，
+/// 复制登录命令后短暂变成绿色对勾。
 /// 垫一个与卡片底色相近的小圆，让角标压在彩色图标上也看得清。
 private struct MiniWarningBadge: View {
     let copied: Bool
+    let waiting: Bool
     let tint: Color
     let colorScheme: ColorScheme
 
@@ -1024,7 +1086,7 @@ private struct MiniWarningBadge: View {
         ZStack {
             Circle()
                 .fill(colorScheme == .dark ? Color(hex: 0x0B0E17) : Color(hex: 0xF4F7FB))
-            Image(systemName: copied ? "checkmark" : "exclamationmark.triangle.fill")
+            Image(systemName: copied ? "checkmark" : waiting ? "ellipsis" : "exclamationmark.triangle.fill")
                 .font(.system(size: copied ? 6.5 : 7, weight: .bold))
                 .foregroundStyle(copied ? Color.green : tint)
         }
@@ -1035,18 +1097,24 @@ private struct MiniWarningBadge: View {
 
 // MARK: - Inline Error Tile
 
-/// 没有数据时占满两列的异常条：图标 + 两三个字的原因 + 图标按钮（复制登录命令 / 重试），完整原因在悬停说明里。
+/// 没有数据时占满两列的异常条：图标 + 两三个字的原因 + 按钮（登录 / 复制登录命令 / 重试），完整原因在悬停说明里。
 private struct InlineErrorTile: View {
     let providerName: String
     let error: ProviderError
+    /// 非 nil 表示点「登录」就能直接登录（BL-033），内容是它的悬停说明。
+    let signInHelp: String?
+    let signInPhase: SignInPhase?
     let loginCommand: String?
     let isRetrying: Bool
     let copiedLoginFeedback: Bool
     let width: CGFloat
     let height: CGFloat
     let colorScheme: ColorScheme
+    let onSignIn: () -> Void
     let onRetry: () -> Void
     let onCopyLoginCommand: (String) -> Void
+
+    private var isWaitingForSignIn: Bool { signInPhase == .waiting }
 
     private var warningColor: Color {
         colorScheme == .light ? Color(hex: 0xB45309) : Color(hex: 0xF59E0B)
@@ -1068,6 +1136,23 @@ private struct InlineErrorTile: View {
 
             Spacer(minLength: 4)
 
+            if let signInHelp {
+                Button(action: onSignIn) {
+                    Text(isWaitingForSignIn ? "登录中…" : "登录")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 22)
+                        .background(Capsule().fill(Color.accentColor.opacity(colorScheme == .dark ? 0.28 : 0.18)))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(signInHelp)
+                .accessibilityLabel(isWaitingForSignIn ? "正在等待登录 \(providerName)，点击重新打开登录页" : "登录 \(providerName)")
+            }
+
             if let loginCommand {
                 iconButton(
                     symbol: copiedLoginFeedback ? "checkmark" : "doc.on.doc",
@@ -1087,8 +1172,8 @@ private struct InlineErrorTile: View {
             ) {
                 onRetry()
             }
-            .disabled(isRetrying)
-            .opacity(isRetrying ? 0.4 : 1)
+            .disabled(isRetrying || isWaitingForSignIn)
+            .opacity(isRetrying || isWaitingForSignIn ? 0.4 : 1)
         }
         .padding(.leading, CardMetrics.tileInset)
         .padding(.trailing, 4)
@@ -1102,6 +1187,7 @@ private struct InlineErrorTile: View {
                 .strokeBorder(warningColor.opacity(colorScheme == .dark ? 0.34 : 0.28), lineWidth: 0.75)
         )
         .help({
+            if let signInHelp { return signInHelp }
             if let detail = error.diagnosticDetail, !detail.isEmpty {
                 return "\(error.userMessage)\n详情：\(detail)"
             }

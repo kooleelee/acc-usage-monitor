@@ -31,7 +31,8 @@
 | `Sources/ACCUsageMonitorCore/CLIEnvironment.swift` | 环境变量白名单、分阶段懒搜索 CLI、原始 `..` 拒绝与词法+规范化路径信任链 |
 | `Sources/ACCUsageMonitorCore/ProcessRunner.swift` | 单线程 `Darwin.poll()` 子进程执行器与 `ProcessTerminationGuard` 生命周期收割 |
 | `Sources/ACCUsageMonitorCore/CodexProvider.swift` | Codex 数据源（`codex app-server --stdio` JSON-RPC `account/rateLimits/read`） |
-| `Sources/ACCUsageMonitorCore/ClaudeCodeProvider.swift` | Claude Code 数据源（官方命令行本地命令 `claude -p "/usage"` 隔离运行 + 文本解析、`claude auth status --json` 取套餐；单飞共享、取消不终止进程、模型调用防护暂停；不读凭证、不访问钥匙串） |
+| `Sources/ACCUsageMonitorCore/ClaudeCodeProvider.swift` | Claude Code 数据源（官方命令行本地命令 `claude -p "/usage"` 隔离运行 + 文本解析、`claude auth status --json` 取套餐；单飞共享、取消不终止进程、模型调用防护暂停；不读凭证、不访问钥匙串；点击登录时运行官方 `claude auth login`，`BL-033`） |
+| `Sources/ACCUsageMonitorCore/SignIn.swift` | 点一下直接登录的状态（等待 / 失败）、登录失效原因推断（`LoginEndReason`）与对应悬停文案（`BL-033`） |
 | `Sources/ACCUsageMonitorCore/AntigravityProvider.swift` | Antigravity 数据源（`agy usage --json` 解析 + glog 根因提取） |
 | `Sources/ACCUsageMonitorCore/UsageCacheStore.swift` | 目录 fd 钉扎（`0700`/`0600`）、Schema 版本化、512KB 上限本地缓存 |
 | `Sources/ACCUsageMonitorCore/UsageStore.swift` | `@MainActor @Observable` 状态编排、生成号防乱序、自适应 `clockTimer`、`refreshTimer`、OSLog `.private` 日志 |
@@ -56,15 +57,17 @@
 - **应用图标**（`BL-021`）：深夜蓝底三道同心弧（陶土橙 / 珍珠白 / 蓝紫渐变）+ 中心星光，只用配色呼应三家、不放商标；菜单栏隐藏额度或未选服务时显示同款单色标志 `AppMark`。
 - **C1 macOS Liquid Glass 卡片（`BL-019` 改版）**：外观直接跟随 macOS 系统明暗；菜单「卡片样式」可选「标准 / 极简」（偏好键 `accUsageMonitor.cardStyle`，不复用旧 `displayMode`）。
   - **标准卡片**：表头只有 `5小时 | 每周` 两个列标题（上沿留白 14pt、距格子 9pt，不得再压紧）；每行 = 图标 + `Codex`/`Claude`/`Agy` + 两格；格内大号百分比 + **极简英文倒计时**（`4h 34m` / `3d 6h` / `Now`，没用过的满额不显示倒计时也不显示 `Full`；显示 100% 但窗口已开始时照常显示倒计时，`BL-032`）+ 3pt 底部进度线；Claude 的 Sonnet/Opus 等附加周额度按两格一行排在下方并带短名。核心百分比 `.fixedSize(horizontal: true, vertical: false).layoutPriority(2)`。
-  - **极简卡片**：竖排，每行只有图标 + 两个数字 + 2pt 细线，偏低/告急数字垫黄/红底，用完显示沙漏 + 恢复倒计时，写法与标准卡片完全一致、只去掉空格（`45m` / `2h28m` / `3d15h`，`BL-024` 起；原「单单位向上取整」会把 2h28m 显示成 `3h`，用户否决）；某列有格子用完时整列从 40pt 加宽到 68pt（最长 `⌛23h59m` 实测 66.5pt），各行保持对齐，恢复后缩回。有旧数据但刷新失败时数字变灰，服务图标右下角挂小 ⚠ 角标（`overlay`，不得改变行宽行高），点图标重试、未登录时复制登录命令；没有数据时按原因显示与标准卡片异常条同一套小图标（`B19-MINI`）。整张卡片不加悬停说明（会盖住各格自己的说明，`B20-MINIHELP`），每家「多久前更新」与套餐写在图标的悬停说明里。
+  - **极简卡片**：竖排，每行只有图标 + 两个数字 + 2pt 细线，偏低/告急数字垫黄/红底，用完显示沙漏 + 恢复倒计时，写法与标准卡片完全一致、只去掉空格（`45m` / `2h28m` / `3d15h`，`BL-024` 起；原「单单位向上取整」会把 2h28m 显示成 `3h`，用户否决）；某列有格子用完时整列从 40pt 加宽到 68pt（最长 `⌛23h59m` 实测 66.5pt），各行保持对齐，恢复后缩回。有旧数据但刷新失败时数字变灰，服务图标右下角挂小 ⚠ 角标（`overlay`，不得改变行宽行高），点图标重试、未登录时复制登录命令（Claude 改为直接登录，见下）；没有数据时按原因显示与标准卡片异常条同一套小图标（`B19-MINI`）。整张卡片不加悬停说明（会盖住各格自己的说明，`B20-MINIHELP`），每家「多久前更新」与套餐写在图标的悬停说明里。
   - **五档颜色只看剩余百分比，不要加回“预计用完时间/节奏”预测**（用户明确否决：用量不均匀无法准确预测，`BL-017` 已取消）：≥50% 不上色；<50% 只把数字与进度线变黄；<30% 整格黄；<10% 整格红；0% 红色沙漏 + 多久恢复。**每格只看自己的剩余量，格子之间互不影响**（`BL-023` 取消了“每周告急时 5 小时格变淡”：灰色只留给旧数据，避免含义混淆）；刷新失败显示旧数据时整格灰色虚线框。
   - **文字精简到极限**：不再有「剩余额度」标题、底栏、套餐/重置次数徽章（改放服务名悬停说明）；更新时间与刷新/「···」按钮只在鼠标悬停（或正在刷新）时出现在「每周」标题右侧。所有列宽固定并按最长内容（`100%`、`23h 59m`、`6d 23h`、`59分钟前`）量过，**任何文字不得换行或溢出**；改动布局后须用深浅两种外观、含用完/旧数据/未登录/附加窗口等极端状态截图核对。
+- **Claude 登录失效时点一下直接登录**（`BL-033`）：标准卡片异常条的「登录」按钮、有旧数据时的整个「图标 + Claude + ⚠」、极简卡片图标、菜单栏下拉的异常行，点击都由官方命令行打开浏览器登录；等待时显示「登录中…」/「…」图标（不用沙漏，沙漏只表示用完），失败后才出现「复制登录命令」作后备。短标题区分「已到期 / 已失效 / 未登录」，原因放悬停说明。**不做到期前提醒**（用户两次否决，`D-03`）。Codex / Antigravity 仍为复制命令，要扩展须先实测其登录命令能否无终端运行。
 - **三家单行卡片对齐与图标**：**Antigravity** 仅保留 `Gemini` 单行额度（彻底移除 `Claude/GPT` 展示与业务逻辑），菜单栏下拉与桌面小组件均与 Codex、Claude Code 保持单行对齐样式；**服务/分组旁不加 `info.circle` 信息图标或展开模型列表**（用户要求极简）。三家图标为自绘矢量（Codex 六环绳结、Claude 不等长光芒、Gemini 蓝紫渐变内凹四角星），菜单栏与极简卡片没有文字，只靠图标区分，改图标须保证 13pt 下仍一眼可辨。
 - **菜单栏图标横条**（`BL-019` 取代 `Codex XX% · Claude XX% · Agy XX%` 文字前缀）：每个已启用服务显示「图标 + 5小时/每周」两个数字，按五档上色（深浅菜单栏均用动态颜色），用完显示沙漏 + 恢复倒计时（与极简卡片同一写法 `2h28m`，随每分钟时钟更新，`BL-024`），读取失败显示 `!`；悬停说明逐行写全服务名与两个额度。关闭「显示菜单栏额度」时只留图标。未选择任何服务时横条为空，菜单栏显示 `UsageStore.noServiceSelectedText`（「未选择服务」，只在 Core 定义一处；菜单、状态行、小组件与悬停提示的零服务文案也都用它，`B20-WORDING` 起不再有「已暂停」「未选择监控服务」等其他说法）。悬停说明与读屏标签每次状态回调都要比较后更新，不能只跟横条的去重 key 走。
 - **服务开关与刷新状态语义**：停用任意服务后，不仅隐藏 UI，还要同步取消在途请求并彻底停止该服务的后台请求与无效定时器（唯一例外：已在运行的 Claude 查询——`/usage` 及其后紧接的一次本地 `auth status`——不强制终止以免打断凭证续期，仅丢弃其结果，`BL-015`）；支持 0/1/2/3 全部组合，且 3 项全选后「全部开启」自动打钩并可再次点击反选全关；菜单栏与小组件菜单选项保持统一（两端都由 `AppMenuModel` 生成，增删菜单项只改这一处；`BL-019` 新增「卡片样式 → 标准 / 极简」，位于「窗口层级」之前）；刷新按钮保留同色原地转圈并整圈起止对齐。
 
 ### 本机环境实情与性能基线（防后续误修）
-- **目录权限兼容**：本机 `/opt/homebrew/bin` 为 `0775`（`admin` 组 gid=80，承载 `codex` 与 `agy` Homebrew Caskroom 软链）。路径安全校验不能强制要求 `0700` 或拒绝 `gid == 80`（wheel/admin），否则会误杀 Homebrew 装的命令行。
+- **命令行安装位置**（2026-12-24 换电脑后核对）：本机没有 Homebrew，`claude`、`codex`、`agy` 都在 `~/.local/bin`；其中 `claude` 与 `codex` 是软链，分别指向 `~/.local/share/claude/versions/` 与 `~/.codex/packages/standalone/` 下的实际版本。
+- **目录权限兼容（为其他用户保留，本机测不到）**：Homebrew 的 `/opt/homebrew/bin` 为 `0775`（`admin` 组 gid=80），旧电脑和不少用户的 `codex` 与 `agy` 由它安装（Caskroom 软链）。路径安全校验不能强制要求 `0700` 或拒绝 `gid == 80`（wheel/admin），否则会误杀 Homebrew 装的命令行。
 - **性能参照（`BL-020` 实测，`BL-028` 复测）**：一次刷新约 7–9 秒，瓶颈在三家命令行本身（`agy` 7–9 秒、偶发 17–24 秒；`codex` 1.5–2.5 秒；`claude` 应用内 2.5–5 秒出完整答案（终端里 0.5–0.8 秒，差距原因未查明）、之后约 1 秒才退出，`BL-028` 起一小时内读过套餐就不再等它退出）。`--probe` 每行带耗时，可直接对比；**不要**给 Claude 设 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` / `DISABLE_TELEMETRY` 提速，那会让 `/usage` 只读本地旧快照（有回归断言）；空闲 2 分钟约 80 ms CPU、内存约 24 MB；零 `acceptsMouseMovedEvents`、零 `GeometryReader`。改动后若明显变差再排查。
 - **`v1.3.2` 起时钟节奏变化（有意为之，非回退）**：`BL-016` 让小组件显示相对更新时间（`BL-019` 去掉底栏后改在悬停时显示于「每周」标题右侧），只要小组件可见或菜单栏显示额度（后者 `BL-024` 起，菜单栏倒计时与悬停说明随时钟更新）且有数据，`clockTimer` 就按数据新旧保持 60s（1 小时内）/ 600s 唤醒；仅在无数据或无服务启用时为 0 次唤醒。另有一个一次性重置补刷新定时器（`F-08`），只在自动刷新活跃时存在。
 
@@ -143,7 +146,8 @@
 5. （可选）已合并的本地旧功能分支可删除 `git branch -d <branch-name>` 保持整洁。不经用户明确要求不执行 `git push`（推送就是对外发布，撤不回来）。
 6. **同步到公开仓库（仅当用户明确说“发布到 GitHub”/“同步到 GitHub”时）**：公开仓库 [kooleelee/acc-usage-monitor](https://github.com/kooleelee/acc-usage-monitor) 只包含「当前代码快照」提交，**不能**把本地仓库加为它的远端、推送本地 `main` 或旧标签（`v1.1.0`、`v1.2.0` 的历史含已删除的读取 Claude 凭证代码，见 `BL-009`）。做法：
    ```bash
-   # 在会话临时目录里操作；gh 已登录 kooleelee（/opt/homebrew/bin/gh）
+   # 在会话临时目录里操作；需要 gh 且已登录 kooleelee。先用 gh auth status 确认：
+   # 本机（2026-12-24 换电脑后）尚未安装 gh，首次发布前先安装，再请用户本人完成登录
    gh repo clone kooleelee/acc-usage-monitor <tmp>/public && cd <tmp>/public
    git rm -rq . && git -C <本仓库> archive vX.Y.Z | tar -x -C .
    git add -A && git -c user.name=koolee -c user.email=32923434+kooleelee@users.noreply.github.com commit -m "release: vX.Y.Z"

@@ -28,7 +28,12 @@ public final class UsageStore {
     /// Services whose CLI was found on this Mac at the last check; menus mark the others as not installed (BL-007).
     public private(set) var installedProviders: Set<ProviderID> = []
 
+    /// Sign-ins started from the app: waiting for the browser, or failed (BL-033).
+    public private(set) var signInPhases: [ProviderID: SignInPhase] = [:]
+
     public var onStatusSummaryChanged: (() -> Void)?
+    /// Fired when a sign-in ended without success, so the UI can show the fallback (copy the command).
+    public var onSignInFailed: ((ProviderID) -> Void)?
     /// Fired when a single provider finishes refreshing (nil error = success), enabling per-provider wake retries (R4-11).
     public var onProviderRefreshCompleted: ((ProviderID, ProviderError?) -> Void)?
     /// Fired after each clock tick moves `now`, so views outside SwiftUI (the menu bar strip, its tooltip) follow the
@@ -43,6 +48,8 @@ public final class UsageStore {
     private let isProviderInstalled: @Sendable (ProviderID) -> Bool
     private var providerTasks: [ProviderID: Task<Void, Never>] = [:]
     private var providerGenerations: [ProviderID: UInt64] = [:]
+    @ObservationIgnored private var signInTasks: [ProviderID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var signInGenerations: [ProviderID: UInt64] = [:]
     @ObservationIgnored nonisolated(unsafe) private var refreshTimer: Timer?
     @ObservationIgnored nonisolated(unsafe) private var clockTimer: Timer?
     @ObservationIgnored nonisolated(unsafe) private var resetRefreshTimer: Timer?
@@ -238,6 +245,7 @@ public final class UsageStore {
 
     private func reconcileEnabledProviders(newlyEnabledIDs: [ProviderID], refreshNewlyEnabled: Bool) {
         for id in providerOrder where !preferences.isProviderEnabled(id) {
+            cancelSignIn(id)
             if let task = providerTasks[id] {
                 task.cancel()
                 providerTasks[id] = nil
@@ -273,6 +281,52 @@ public final class UsageStore {
         onStatusSummaryChanged?()
     }
 
+    // MARK: - One-Click Sign-In (BL-033)
+
+    /// Whether a click should sign in right here: a login problem of a service that supports it.
+    public func canSignIn(_ id: ProviderID, for error: ProviderError) -> Bool {
+        error.kind == .authRequired && providers[id]?.supportsSignIn == true
+    }
+
+    /// Starts the CLI's browser sign-in. Called again while one is waiting, it starts over (the page was closed).
+    /// Refreshes of this service pause until it ends, then run once to show the result.
+    public func signIn(_ id: ProviderID) {
+        guard !isShutDown, preferences.isProviderEnabled(id), let provider = providers[id], provider.supportsSignIn else { return }
+        cancelSignIn(id)
+        cancelInFlightRefresh(id)
+        let generation = signInGenerations[id] ?? 0
+        signInPhases[id] = .waiting
+        onStatusSummaryChanged?()
+        signInTasks[id] = Task { [weak self] in
+            var failure: ProviderError?
+            do {
+                try await provider.signIn()
+            } catch let error as ProviderError {
+                failure = error
+            } catch {
+                failure = ProviderError(provider: id, kind: .processFailed, userMessage: "登录没有完成", diagnosticDetail: error.localizedDescription)
+            }
+            self?.finishSignIn(id, generation: generation, failure: failure)
+        }
+    }
+
+    private func finishSignIn(_ id: ProviderID, generation: UInt64, failure: ProviderError?) {
+        guard !isShutDown, signInGenerations[id] ?? 0 == generation else { return }
+        signInTasks[id] = nil
+        signInPhases[id] = failure.map(SignInPhase.failed)
+        // Also after a failure: the user may have signed in elsewhere meanwhile, and success clears the failed phase.
+        refreshProvider(id, force: true, isManual: true)
+        if failure != nil { onSignInFailed?(id) }
+    }
+
+    /// Stops a waiting sign-in and forgets a failed one. The superseded task's result is ignored.
+    private func cancelSignIn(_ id: ProviderID) {
+        signInGenerations[id] = (signInGenerations[id] ?? 0) &+ 1
+        signInTasks[id]?.cancel()
+        signInTasks[id] = nil
+        signInPhases[id] = nil
+    }
+
     // MARK: - Refresh Orchestration (Generation-Guarded Per-Provider Tasks, R2-23)
 
     public func refreshAll(force: Bool = false, isManual: Bool = false) {
@@ -290,6 +344,8 @@ public final class UsageStore {
 
     public func refreshProvider(_ id: ProviderID, force: Bool = true, isManual: Bool = false) {
         guard !isShutDown, preferences.isProviderEnabled(id), let provider = providers[id] else { return }
+        // The login is being replaced right now: reading it could race with the CLI writing the new one (BL-033).
+        guard signInPhases[id] != .waiting else { return }
         if isManual {
             provider.prepareForManualRetry()
         }
@@ -339,6 +395,7 @@ public final class UsageStore {
         guard !isShutDown, preferences.isProviderEnabled(id), providerGenerations[id] == generation else { return }
         snapshotRequestedAt[id] = min(requestedAt, snapshot.fetchedAt)
         lastRefreshErrors[id] = nil
+        signInPhases[id] = nil
         if var handled = handledResetDates[id] {
             let activeResetDates = Set(snapshot.groups.lazy.flatMap(\.windows).compactMap(\.resetState.date))
             handled.formIntersection(activeResetDates)
@@ -364,9 +421,14 @@ public final class UsageStore {
 
     private func handleProviderFailure(id: ProviderID, generation: UInt64, error: ProviderError) {
         guard !isShutDown, preferences.isProviderEnabled(id), providerGenerations[id] == generation else { return }
+        // The CLI usually forgets the end date together with the login; the last good reading still has it (BL-033).
+        let error = error.addingLoginEndReason(
+            LoginEndReason.infer(expectedEnd: states[id]?.snapshot?.loginExpiresAt, now: clock())
+        )
         let detail = error.diagnosticDetail ?? "(no detail)"
+        let reason = error.loginEndReason?.logLabel ?? "-"
         Self.logger.warning(
-            "Provider \(id.rawValue, privacy: .public) refresh failed [\(error.kind.rawValue, privacy: .public)]: \(detail, privacy: .private)"
+            "Provider \(id.rawValue, privacy: .public) refresh failed [\(error.kind.rawValue, privacy: .public), login end: \(reason, privacy: .public)]: \(detail, privacy: .private)"
         )
         lastRefreshErrors[id] = error
         var st = state(for: id)
@@ -402,21 +464,8 @@ public final class UsageStore {
     /// Cancels all in-flight refreshes while preserving existing cached snapshots (used on sleep/lock, R3-07, R4-14).
     public func cancelInFlightRefreshes() {
         var cancelledAny = false
-        for id in providerOrder {
-            if let task = providerTasks[id] {
-                cancelledAny = true
-                task.cancel()
-                providerTasks[id] = nil
-                providerGenerations[id] = (providerGenerations[id] ?? 0) &+ 1
-                // The cancelled request may have been a reset's extra refresh: let it run again on resume (BL-026).
-                handledResetDates[id] = nil
-                var st = state(for: id)
-                st.isRefreshing = false
-                if st.status == .loading {
-                    st.status = .idle
-                }
-                states[id] = st
-            }
+        for id in providerOrder where cancelInFlightRefresh(id) {
+            cancelledAny = true
         }
         if cancelledAny {
             onStatusSummaryChanged?()
@@ -424,6 +473,24 @@ public final class UsageStore {
         if !isAnyRefreshing {
             persistCacheIfDirty()
         }
+    }
+
+    /// Cancels one service's refresh, if any, keeping its cached snapshot. Returns whether there was one.
+    @discardableResult
+    private func cancelInFlightRefresh(_ id: ProviderID) -> Bool {
+        guard let task = providerTasks[id] else { return false }
+        task.cancel()
+        providerTasks[id] = nil
+        providerGenerations[id] = (providerGenerations[id] ?? 0) &+ 1
+        // The cancelled request may have been a reset's extra refresh: let it run again on resume (BL-026).
+        handledResetDates[id] = nil
+        var st = state(for: id)
+        st.isRefreshing = false
+        if st.status == .loading {
+            st.status = .idle
+        }
+        states[id] = st
+        return true
     }
 
     // MARK: - Unified Timer Lifecycle & Shutdown (R2-13, R2-23)
@@ -497,6 +564,9 @@ public final class UsageStore {
             task.cancel()
         }
         providerTasks.removeAll()
+        for id in providerOrder {
+            cancelSignIn(id)
+        }
         persistCacheIfDirty(synchronously: true)
     }
 

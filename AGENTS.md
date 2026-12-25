@@ -36,6 +36,6 @@ description: ACC 用量监测项目的自动加载工程总纲：协作方式、
 1. **工具链**：本机只有 CommandLineTools（无 Xcode、`XCTest`、`SwiftUIMacros`）。所以 `WidgetView.swift` 不能用 `@State`（缺宏插件会编译失败，视图状态放 `@Observable WidgetUIState`）；测试只用 Swift Testing；不跑裸 `swift test`（找不到测试框架路径），用 `TMPDIR=/tmp ./scripts/build_app.sh` 或 `acceptance.sh`。
 2. **最低系统 macOS 14.0**：不用 macOS 15+ 才有的 API（如 `Synchronization.Mutex`，锁用 `OSAllocatedUnfairLock`），否则老系统上无法运行。
 3. **不读凭证、不碰钥匙串**（`BL-015` / `BL-009` 起）：额度只通过三家官方命令行获取。原因：读凭证会触发系统密码弹窗，也带来凭证泄露风险。
-4. **安全措施不弱化**，各自防的是：`CLIEnvironment` 防止被篡改的 PATH / 环境变量让我们执行恶意程序（同时兼容本机 `/opt/homebrew/bin` 为 `0775 admin(80)`，否则会误杀 Homebrew 装的 `codex` / `agy`）；`Sanitizer` 防止密钥出现在界面和日志；`UsageStore` 日志用 `privacy: .private` 防止命令行输出落进系统日志；`UsageCacheStore` 目录 `0700` / 文件 `0600` 防止其他用户读缓存；`SingleInstanceGuard`（`O_EXLOCK | O_CLOEXEC`）防止多开互相抢刷新。
+4. **安全措施不弱化**，各自防的是：`CLIEnvironment` 防止被篡改的 PATH / 环境变量让我们执行恶意程序（同时须兼容 Homebrew 的 `/opt/homebrew/bin` 为 `0775 admin(80)`：本机没装 Homebrew，但其他用户会用它装 `codex` / `agy`，去掉兼容会误杀）；`Sanitizer` 防止密钥出现在界面和日志；`UsageStore` 日志用 `privacy: .private` 防止命令行输出落进系统日志；`UsageCacheStore` 目录 `0700` / 文件 `0600` 防止其他用户读缓存；`SingleInstanceGuard`（`O_EXLOCK | O_CLOEXEC`）防止多开互相抢刷新。
 5. **产品与 UI 约定**：五档颜色、精简文字、标准 / 极简卡片、三家图标、菜单项与菜单栏横条等，都是用户逐条拍板过的。改界面、菜单或菜单栏前先读 [`docs/AGENT_PLAYBOOK.md`](docs/AGENT_PLAYBOOK.md) 第一节「已确认的产品与 UI 设计约束」，不要回退；其中「不做用完时间预测」用户已明确否决过（`BL-017`）。
 6. **应用名与标识**（`BL-021` 起）：「ACC 用量监测」（ACC Usage Monitor）、应用包 `ACC用量监测.app`、程序 `ACCUsageMonitor`、应用 ID `com.koolee.accusagemonitor`、偏好键前缀 `accUsageMonitor.`。旧 ID `com.koolee.usagemonitor` 只用于一次性设置搬家与开机自启残留清理。

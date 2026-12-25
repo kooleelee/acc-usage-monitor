@@ -41,7 +41,7 @@ let snaps: [ProviderID: ProviderSnapshot] = [
 
 @MainActor func hosting(_ store: UsageStore) -> NSHostingView<WidgetView> {
     let v = NSHostingView(rootView: WidgetView(store: store, uiState: WidgetUIState(), onRefreshAll: {}, onRefreshProvider: { _ in },
-        onSetAllProvidersEnabled: { _ in }, onMenuAction: { _ in }, onCopyLoginCommand: { _, _ in }, onContentSizeChanged: { _ in }))
+        onSetAllProvidersEnabled: { _ in }, onMenuAction: { _ in }, onCopyLoginCommand: { _, _ in }, onSignIn: { _ in }, onContentSizeChanged: { _ in }))
     v.setFrameSize(v.fittingSize)
     return v
 }
