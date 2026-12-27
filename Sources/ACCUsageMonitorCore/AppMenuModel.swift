@@ -16,6 +16,7 @@ public enum AppMenuAction: Hashable, Sendable {
     case selectPinMode(WidgetPinMode)
     case selectCardStyle(WidgetCardStyle)
     case selectRefreshInterval(Int)
+    case selectAutoTriggerCountdown(Bool)
     case quit
 }
 
@@ -71,6 +72,21 @@ public enum AppMenuModel {
             )
         }
 
+        let triggerEntries: [AppMenuEntry] = [
+            .item(
+                title: "仅手动触发",
+                action: .selectAutoTriggerCountdown(false),
+                isEnabled: true,
+                isChecked: !prefs.autoTriggerCountdown
+            ),
+            .item(
+                title: "自动触发",
+                action: .selectAutoTriggerCountdown(true),
+                isEnabled: true,
+                isChecked: prefs.autoTriggerCountdown
+            ),
+        ]
+
         return [
             refreshEntry(store: store),
             .separator,
@@ -91,6 +107,7 @@ public enum AppMenuModel {
             .submenu(title: "卡片样式", entries: cardStyleEntries),
             .submenu(title: "窗口层级", entries: pinEntries),
             .submenu(title: "自动刷新频率", entries: intervalEntries),
+            .submenu(title: "满额触发计时", entries: triggerEntries),
             .separator,
             .item(title: "退出", action: .quit, isEnabled: true, isChecked: nil),
         ]

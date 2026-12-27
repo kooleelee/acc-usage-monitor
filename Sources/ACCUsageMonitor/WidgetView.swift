@@ -139,6 +139,8 @@ struct WidgetView: View {
     let onCopyLoginCommand: (ProviderID, String) -> Void
     /// 点一下直接登录（BL-033）：由官方命令行打开浏览器登录页。
     let onSignIn: (ProviderID) -> Void
+    /// 点一下发送极短消息触发 5 小时倒计时（BL-034）。
+    let onTriggerCountdown: (ProviderID) -> Void
     let onContentSizeChanged: (CGSize) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -177,6 +179,9 @@ struct WidgetView: View {
         )
         .onHover { hovering in
             uiState.isHovering = hovering
+            if !hovering {
+                uiState.hoveredTriggerProviderID = nil
+            }
         }
         .contextMenu {
             contextMenuItems
@@ -383,14 +388,26 @@ struct WidgetView: View {
                     } else {
                         subgroupNameCell(group)
                     }
-                    tilePair(group: group, windows: Array(group.windows.prefix(2)), isStale: isStale, showsLabel: false)
+                    tilePair(
+                        providerID: index == 0 ? id : nil,
+                        group: group,
+                        windows: Array(group.windows.prefix(2)),
+                        isStale: isStale,
+                        showsLabel: false
+                    )
                 }
                 // Extra windows (e.g. Claude Sonnet / Opus weekly) sit underneath in pairs with their short label.
                 let extras = Array(group.windows.dropFirst(2))
                 ForEach(Array(stride(from: 0, to: extras.count, by: 2)), id: \.self) { start in
                     HStack(spacing: CardMetrics.columnGap) {
                         Color.clear.frame(width: CardMetrics.nameColumn, height: 1)
-                        tilePair(group: group, windows: Array(extras[start..<min(start + 2, extras.count)]), isStale: isStale, showsLabel: true)
+                        tilePair(
+                            providerID: nil,
+                            group: group,
+                            windows: Array(extras[start..<min(start + 2, extras.count)]),
+                            isStale: isStale,
+                            showsLabel: true
+                        )
                     }
                 }
             }
@@ -496,18 +513,82 @@ struct WidgetView: View {
     }
 
     @ViewBuilder
-    private func tilePair(group: QuotaGroup, windows: [QuotaWindow], isStale: Bool, showsLabel: Bool) -> some View {
+    private func tilePair(providerID: ProviderID?, group: QuotaGroup, windows: [QuotaWindow], isStale: Bool, showsLabel: Bool) -> some View {
         HStack(spacing: CardMetrics.columnGap) {
             ForEach(windows) { window in
-                QuotaTile(
+                let isTriggerSlot = (providerID != nil) && !showsLabel && window.isFiveHourWindow
+                let eligibility = (isTriggerSlot ? providerID.map { store.triggerEligibility(for: $0) } : nil) ?? .notNeeded
+                let triggerPhase = isTriggerSlot ? providerID.flatMap { store.triggerPhases[$0] } : nil
+                let supportsTrigger = isTriggerSlot && (providerID.map { store.supportsCountdownTrigger($0) } ?? false)
+                let canClickTrigger = isTriggerSlot && (providerID.map { store.canManuallyTriggerCountdown($0) } ?? false)
+                let canRetryTriggered = isTriggerSlot && (providerID.map { store.isTriggeredOverdue($0) } ?? false)
+                // UA-01: gate on outer `uiState.isHovering` so a torn-down tracking area can never leave a tile highlighted.
+                let isHovered = isTriggerSlot && uiState.isHovering && providerID != nil && uiState.hoveredTriggerProviderID == providerID
+                let triggerLabel = isTriggerSlot
+                    ? QuotaTriggerPolicy.standardTileRightLabel(
+                        eligibility: eligibility,
+                        phase: triggerPhase,
+                        supportsTrigger: supportsTrigger,
+                        isHovered: isHovered,
+                        canRetryTriggered: canRetryTriggered
+                    )
+                    : nil
+                let extraHelp = isTriggerSlot
+                    ? QuotaTriggerPolicy.tileHelpSuffix(
+                        eligibility: eligibility,
+                        phase: triggerPhase,
+                        supportsTrigger: supportsTrigger,
+                        canRetryTriggered: canRetryTriggered
+                    )
+                    : nil
+                let triggerA11yStatus = isTriggerSlot
+                    ? QuotaTriggerPolicy.accessibilityTriggerStatus(
+                        eligibility: eligibility,
+                        phase: triggerPhase,
+                        canRetryTriggered: canRetryTriggered
+                    )
+                    : nil
+                let isTriggerError = triggerPhase?.failedError != nil && eligibility == .eligible
+
+                let tile = QuotaTile(
                     groupTitle: group.title,
                     window: window,
                     style: window.cellStyle(isStale: isStale),
                     now: store.now,
                     showsLabel: showsLabel,
                     colorScheme: colorScheme,
-                    reduceMotion: reduceMotion
+                    reduceMotion: reduceMotion,
+                    triggerRightLabel: triggerLabel,
+                    isTriggerRightLabelError: isTriggerError,
+                    isTriggerHoverHighlighted: canClickTrigger && isHovered,
+                    extraHelp: extraHelp,
+                    accessibilityTriggerStatus: triggerA11yStatus
                 )
+
+                if canClickTrigger, let id = providerID {
+                    Button {
+                        uiState.hoveredTriggerProviderID = nil
+                        onTriggerCountdown(id)
+                    } label: {
+                        tile
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering {
+                            uiState.hoveredTriggerProviderID = id
+                        } else if uiState.hoveredTriggerProviderID == id {
+                            uiState.hoveredTriggerProviderID = nil
+                        }
+                    }
+                    .onDisappear {
+                        if uiState.hoveredTriggerProviderID == id {
+                            uiState.hoveredTriggerProviderID = nil
+                        }
+                    }
+                    .accessibilityHint("发送极短消息以开启 5 小时倒计时")
+                } else {
+                    tile
+                }
             }
             if windows.count == 1 {
                 Color.clear.frame(width: CardMetrics.tileWidth, height: CardMetrics.tileHeight)
@@ -635,14 +716,50 @@ struct WidgetView: View {
             if let group {
                 let windows = Array(group.windows.prefix(2))
                 ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
-                    MiniQuotaCell(
+                    let isTriggerSlot = window.isFiveHourWindow
+                    let eligibility = isTriggerSlot ? store.triggerEligibility(for: id) : .notNeeded
+                    let triggerPhase = isTriggerSlot ? store.triggerPhases[id] : nil
+                    let supportsTrigger = isTriggerSlot && store.supportsCountdownTrigger(id)
+                    let canClickTrigger = isTriggerSlot && store.canManuallyTriggerCountdown(id)
+                    let canRetryTriggered = isTriggerSlot && store.isTriggeredOverdue(id)
+                    let extraHelp = isTriggerSlot
+                        ? QuotaTriggerPolicy.tileHelpSuffix(
+                            eligibility: eligibility,
+                            phase: triggerPhase,
+                            supportsTrigger: supportsTrigger,
+                            canRetryTriggered: canRetryTriggered
+                        )
+                        : nil
+                    let triggerA11yStatus = isTriggerSlot
+                        ? QuotaTriggerPolicy.accessibilityTriggerStatus(
+                            eligibility: eligibility,
+                            phase: triggerPhase,
+                            canRetryTriggered: canRetryTriggered
+                        )
+                        : nil
+                    let cell = MiniQuotaCell(
                         groupTitle: group.title,
                         window: window,
                         style: window.cellStyle(isStale: isStale),
                         now: store.now,
                         colorScheme: colorScheme,
-                        width: widths[index]
+                        width: widths[index],
+                        isTriggering: triggerPhase?.isTriggering == true,
+                        isTriggerError: triggerPhase?.failedError != nil && eligibility == .eligible,
+                        extraHelp: extraHelp,
+                        accessibilityTriggerStatus: triggerA11yStatus
                     )
+                    if canClickTrigger {
+                        Button {
+                            onTriggerCountdown(id)
+                        } label: {
+                            cell.contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("发送极短消息以开启 5 小时倒计时")
+                    } else {
+                        cell
+                    }
                 }
                 if windows.count == 1 {
                     Color.clear.frame(width: widths[1], height: 1)
@@ -786,16 +903,19 @@ struct WidgetView: View {
 // MARK: - Tooltip & Accessibility Text
 
 enum QuotaTileText {
-    static func help(groupTitle: String, window: QuotaWindow, style: QuotaCellStyle, now: Date) -> String {
+    static func help(groupTitle: String, window: QuotaWindow, style: QuotaCellStyle, now: Date, extraHelp: String? = nil) -> String {
         let countdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
         var text = "\(groupTitle) · \(window.label)：剩余 \(window.remainingPercent)%（\(countdown)）"
         if style == .stale {
             text += "\n最近一次刷新失败，这是之前的数据"
         }
+        if let extraHelp, !extraHelp.isEmpty {
+            text += "\n\(extraHelp)"
+        }
         return text
     }
 
-    static func accessibilityValue(window: QuotaWindow, style: QuotaCellStyle, now: Date) -> String {
+    static func accessibilityValue(window: QuotaWindow, style: QuotaCellStyle, now: Date, triggerStatus: String? = nil) -> String {
         let countdown = QuotaFormatter.formatCountdown(for: window.resetState, now: now)
         let status: String
         switch style {
@@ -809,7 +929,8 @@ enum QuotaTileText {
             case .exhausted: status = "，已用完"
             }
         }
-        return "剩余 \(window.remainingPercent)%\(status)，\(countdown)"
+        let triggerSuffix = triggerStatus.map { "，\($0)" } ?? ""
+        return "剩余 \(window.remainingPercent)%\(status)，\(countdown)\(triggerSuffix)"
     }
 }
 
@@ -830,6 +951,11 @@ private struct QuotaTile: View {
     let showsLabel: Bool
     let colorScheme: ColorScheme
     let reduceMotion: Bool
+    var triggerRightLabel: String? = nil
+    var isTriggerRightLabelError: Bool = false
+    var isTriggerHoverHighlighted: Bool = false
+    var extraHelp: String? = nil
+    var accessibilityTriggerStatus: String? = nil
 
     var body: some View {
         let colors = TileColors.resolve(style, colorScheme)
@@ -845,6 +971,15 @@ private struct QuotaTile: View {
                     : QuotaFormatter.formatShortCountdown(for: window.resetState, now: now)
             }
         }()
+        let warningTint = colorScheme == .light ? Color(hex: 0xB45309) : Color(hex: 0xF59E0B)
+        let rightLabel = countdown ?? triggerRightLabel
+        let rightLabelColor: Color = {
+            if countdown != nil { return colors.countdown }
+            return isTriggerRightLabelError ? warningTint : colors.countdown
+        }()
+        let effectiveBorder: Color = isTriggerHoverHighlighted
+            ? Color.accentColor.opacity(colorScheme == .dark ? 0.55 : 0.45)
+            : colors.border
 
         // BL-032: `Sonnet` + `100%` + `6d 23h` only fits the 100pt content width with a slightly smaller
         // percentage and the mini card's spaceless countdown (`6d23h`).
@@ -897,10 +1032,10 @@ private struct QuotaTile: View {
 
                     Spacer(minLength: 4)
 
-                    if let countdown {
-                        Text(isTight ? countdown.replacingOccurrences(of: " ", with: "") : countdown)
-                            .font(.system(size: showsLabel ? 10.5 : 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(colors.countdown)
+                    if let rightLabel {
+                        Text(isTight ? rightLabel.replacingOccurrences(of: " ", with: "") : rightLabel)
+                            .font(.system(size: showsLabel ? 10.5 : (countdown == nil ? 10.5 : 11), weight: .medium, design: .rounded))
+                            .foregroundStyle(rightLabelColor)
                             .monospacedDigit()
                             .lineLimit(1)
                             .minimumScaleFactor(isTight ? 0.65 : 0.7)
@@ -931,12 +1066,12 @@ private struct QuotaTile: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: CardMetrics.tileRadius, style: .continuous)
-                .strokeBorder(colors.border, style: StrokeStyle(lineWidth: 0.75, dash: colors.dashed ? [3, 2.5] : []))
+                .strokeBorder(effectiveBorder, style: StrokeStyle(lineWidth: 0.75, dash: colors.dashed ? [3, 2.5] : []))
         )
-        .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now))
+        .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now, extraHelp: extraHelp))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(groupTitle) \(window.label)")
-        .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now))
+        .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now, triggerStatus: accessibilityTriggerStatus))
     }
 }
 
@@ -986,11 +1121,17 @@ private struct MiniQuotaCell: View {
     let colorScheme: ColorScheme
     /// 40pt, or `miniWideCell` while this column shows a used-up countdown (BL-024).
     let width: CGFloat
+    var isTriggering: Bool = false
+    var isTriggerError: Bool = false
+    var extraHelp: String? = nil
+    var accessibilityTriggerStatus: String? = nil
 
     var body: some View {
         let colors = TileColors.resolve(style, colorScheme)
         let tier = style.tier
         let hasChip = tier == .low || tier == .critical
+        let warningTint = colorScheme == .light ? Color(hex: 0xB45309) : Color(hex: 0xF59E0B)
+        let numberColor = isTriggerError ? warningTint : colors.number
 
         Group {
             if tier == .exhausted {
@@ -1009,7 +1150,7 @@ private struct MiniQuotaCell: View {
                     Text("\(window.remainingPercent)")
                         .font(.system(size: 16, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(colors.number)
+                        .foregroundStyle(numberColor)
                         .lineLimit(1)
                         .fixedSize()
                         .padding(.horizontal, hasChip ? 4 : 0)
@@ -1031,11 +1172,12 @@ private struct MiniQuotaCell: View {
                 }
             }
         }
+        .opacity(isTriggering ? 0.55 : 1)
         .frame(width: width, alignment: .leading)
-        .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now))
+        .help(QuotaTileText.help(groupTitle: groupTitle, window: window, style: style, now: now, extraHelp: extraHelp))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(groupTitle) \(window.label)")
-        .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now))
+        .accessibilityValue(QuotaTileText.accessibilityValue(window: window, style: style, now: now, triggerStatus: accessibilityTriggerStatus))
     }
 }
 

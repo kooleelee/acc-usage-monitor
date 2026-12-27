@@ -30,6 +30,14 @@ public final class UsageStore {
 
     /// Sign-ins started from the app: waiting for the browser, or failed (BL-033).
     public private(set) var signInPhases: [ProviderID: SignInPhase] = [:]
+    /// Short-message countdown triggers started automatically or manually (BL-034).
+    public private(set) var triggerPhases: [ProviderID: CountdownTriggerPhase] = [:]
+
+    /// Minimum spacing between automatic countdown triggers per provider so a stuck/unrecognized reset never loops.
+    public static let autoTriggerCooldownSeconds: TimeInterval = 30 * 60
+    /// Wait past `QuotaWindow.rollingResetTolerance` (5 min) before confirming that a tiny trigger message started
+    /// the countdown when the immediate refresh still rounds usage down to 100% (BL-032, BL-034).
+    public static let triggerConfirmDelaySeconds: TimeInterval = QuotaWindow.rollingResetTolerance + 15
 
     public var onStatusSummaryChanged: (() -> Void)?
     /// Fired when a sign-in ended without success, so the UI can show the fallback (copy the command).
@@ -50,11 +58,23 @@ public final class UsageStore {
     private var providerGenerations: [ProviderID: UInt64] = [:]
     @ObservationIgnored private var signInTasks: [ProviderID: Task<Void, Never>] = [:]
     @ObservationIgnored private var signInGenerations: [ProviderID: UInt64] = [:]
+    @ObservationIgnored private var triggerTasks: [ProviderID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var triggerGenerations: [ProviderID: UInt64] = [:]
+    @ObservationIgnored private var triggerIsManual: [ProviderID: Bool] = [:]
+    /// Cooldown timestamp saved before a trigger attempt starts so explicit cancellation restores it (`SA-02`).
+    @ObservationIgnored private var triggerPreviousCooldownDate: [ProviderID: Date?] = [:]
+    /// `.triggered(at:)` dates that already had their one confirm refresh dispatched (`SA-01`, mirroring `handledResetDates`).
+    @ObservationIgnored private var handledTriggerConfirmAt: [ProviderID: Date] = [:]
+    /// Providers that have completed at least one live fetch in this session (prevents auto-triggering on stale cache).
+    @ObservationIgnored private var liveFetchedProviders: Set<ProviderID> = []
     @ObservationIgnored nonisolated(unsafe) private var refreshTimer: Timer?
     @ObservationIgnored nonisolated(unsafe) private var clockTimer: Timer?
     @ObservationIgnored nonisolated(unsafe) private var resetRefreshTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var triggerConfirmTimer: Timer?
     /// The reset date the pending `resetRefreshTimer` follows, so unrelated reconciles keep the timer as is.
     @ObservationIgnored private var resetRefreshTarget: Date?
+    /// The confirm fire date the pending `triggerConfirmTimer` follows.
+    @ObservationIgnored private var triggerConfirmTarget: Date?
     /// Reset dates already followed by their one extra refresh, per provider (F-08).
     @ObservationIgnored private var handledResetDates: [ProviderID: Set<Date>] = [:]
     /// When the request behind each provider's current snapshot started: a reset that passed while that request was
@@ -69,12 +89,15 @@ public final class UsageStore {
     private var currentClockInterval: TimeInterval?
     private var refreshTimerActive = false
     private var refreshIntervalObserverID: UInt64?
+    private var autoTriggerObserverID: UInt64?
     private var hasDirtyCache = false
     private var isShutDown = false
     /// Fetch tasks created and finished so far. Lets the state-machine property tests wait until every fetch has
     /// landed before checking invariants (BL-020); never read by the app.
     @ObservationIgnored private(set) var fetchTasksStarted = 0
     @ObservationIgnored private(set) var fetchTasksSettled = 0
+    @ObservationIgnored private(set) var triggerTasksStarted = 0
+    @ObservationIgnored private(set) var triggerTasksSettled = 0
 
     public init(
         providers: [any UsageProvider]? = nil,
@@ -114,6 +137,9 @@ public final class UsageStore {
             guard let self, self.refreshTimerActive, !self.isShutDown else { return }
             self.restartAutoRefreshTimer()
         }
+        autoTriggerObserverID = preferences.addAutoTriggerCountdownObserver { [weak self] enabled in
+            self?.handleAutoTriggerPreferenceChanged(enabled)
+        }
 
         if autoStartTimers {
             updateTimerLifecycle(clockActive: true, refreshActive: true, refreshIfStale: false)
@@ -124,15 +150,18 @@ public final class UsageStore {
         let ct = clockTimer
         let rt = refreshTimer
         let rrt = resetRefreshTimer
+        let tct = triggerConfirmTimer
         if Thread.isMainThread {
             ct?.invalidate()
             rt?.invalidate()
             rrt?.invalidate()
+            tct?.invalidate()
         } else {
             DispatchQueue.main.async {
                 ct?.invalidate()
                 rt?.invalidate()
                 rrt?.invalidate()
+                tct?.invalidate()
             }
         }
     }
@@ -246,6 +275,9 @@ public final class UsageStore {
     private func reconcileEnabledProviders(newlyEnabledIDs: [ProviderID], refreshNewlyEnabled: Bool) {
         for id in providerOrder where !preferences.isProviderEnabled(id) {
             cancelSignIn(id)
+            cancelTrigger(id)
+            liveFetchedProviders.remove(id)
+            handledTriggerConfirmAt[id] = nil
             if let task = providerTasks[id] {
                 task.cancel()
                 providerTasks[id] = nil
@@ -293,6 +325,7 @@ public final class UsageStore {
     public func signIn(_ id: ProviderID) {
         guard !isShutDown, preferences.isProviderEnabled(id), let provider = providers[id], provider.supportsSignIn else { return }
         cancelSignIn(id)
+        cancelTrigger(id)
         cancelInFlightRefresh(id)
         let generation = signInGenerations[id] ?? 0
         signInPhases[id] = .waiting
@@ -327,6 +360,225 @@ public final class UsageStore {
         signInPhases[id] = nil
     }
 
+    // MARK: - Short-Message Countdown Trigger (BL-034)
+
+    public func supportsCountdownTrigger(_ id: ProviderID) -> Bool {
+        providers[id]?.supportsCountdownTrigger == true
+    }
+
+    public func triggerEligibility(for id: ProviderID) -> CountdownTriggerEligibility {
+        let st = state(for: id)
+        return QuotaTriggerPolicy.eligibility(for: st.snapshot, error: st.status.error)
+    }
+
+    /// Whether a `.triggered(at:)` phase has passed the 5-minute confirm window (`SA-03` / `UA-02`).
+    /// Reads observable `now` so SwiftUI views re-evaluate on clock ticks, and `max(now, clock())` so mock-clock
+    /// tests see elapsed time immediately.
+    public func isTriggeredOverdue(_ id: ProviderID) -> Bool {
+        guard case let .triggered(at) = triggerPhases[id] else { return false }
+        let effectiveNow = max(now, clock())
+        return effectiveNow.timeIntervalSince(at) >= Self.triggerConfirmDelaySeconds
+    }
+
+    /// Whether a manual click on the untouched 5-hour tile (or menu item) should send a short trigger message right now.
+    public func canManuallyTriggerCountdown(_ id: ProviderID) -> Bool {
+        guard !isShutDown,
+              preferences.isProviderEnabled(id),
+              providers[id]?.supportsCountdownTrigger == true,
+              signInPhases[id] != .waiting,
+              triggerEligibility(for: id) == .eligible
+        else { return false }
+        switch triggerPhases[id] {
+        case .triggering:
+            return false
+        case .triggered:
+            return isTriggeredOverdue(id)
+        case nil, .failed:
+            return true
+        }
+    }
+
+    /// One-shot confirm refresh for providers whose `.triggered(at:)` passed the confirm window (e.g. menu opened
+    /// while timers were inactive in menu-bar-icon-only mode, `SA-03` / `UA-02`).
+    public func refreshOverdueTriggeredProviders() {
+        guard !isShutDown else { return }
+        let instant = clock()
+        now = instant
+        for id in enabledProviderOrder {
+            guard case let .triggered(at) = triggerPhases[id],
+                  at.addingTimeInterval(Self.triggerConfirmDelaySeconds) <= instant,
+                  handledTriggerConfirmAt[id] != at,
+                  !state(for: id).isRefreshing
+            else { continue }
+            handledTriggerConfirmAt[id] = at
+            refreshProvider(id, force: false)
+        }
+    }
+
+    /// Sends a short isolated message via `id`'s CLI to start its untouched 5-hour quota countdown.
+    /// Automatic triggers respect the menu toggle, active session/timers, and a 30-minute per-provider cooldown.
+    public func triggerCountdown(_ id: ProviderID, isManual: Bool = true) {
+        guard !isShutDown,
+              preferences.isProviderEnabled(id),
+              let provider = providers[id],
+              provider.supportsCountdownTrigger,
+              signInPhases[id] != .waiting,
+              triggerEligibility(for: id) == .eligible,
+              triggerPhases[id]?.isTriggering != true
+        else { return }
+
+        let currentNow = clock()
+        if case let .triggered(at) = triggerPhases[id],
+           currentNow.timeIntervalSince(at) < Self.triggerConfirmDelaySeconds
+        {
+            return
+        }
+
+        if !isManual {
+            guard preferences.autoTriggerCountdown, refreshTimerActive else { return }
+            if let last = preferences.lastCountdownTriggerDate(for: id) {
+                let elapsed = currentNow.timeIntervalSince(last)
+                guard elapsed >= Self.autoTriggerCooldownSeconds || elapsed < -Self.autoTriggerCooldownSeconds else {
+                    return
+                }
+            }
+        }
+
+        cancelInFlightRefresh(id)
+        handledTriggerConfirmAt[id] = nil
+        triggerPreviousCooldownDate[id] = preferences.lastCountdownTriggerDate(for: id)
+        preferences.setLastCountdownTriggerDate(currentNow, for: id)
+        preferences.setLastCountdownTriggerSuccessDate(nil, for: id)
+
+        let nextGen = (triggerGenerations[id] ?? 0) &+ 1
+        triggerGenerations[id] = nextGen
+        triggerIsManual[id] = isManual
+        triggerPhases[id] = .triggering
+        reconcileTriggerConfirmTimer()
+        onStatusSummaryChanged?()
+
+        triggerTasksStarted += 1
+        triggerTasks[id] = Task { [weak self] in
+            var failure: ProviderError?
+            do {
+                try await provider.triggerCountdown()
+            } catch let error as ProviderError {
+                failure = error
+            } catch is CancellationError {
+                failure = ProviderError(provider: id, kind: .cancelled, userMessage: "已取消 \(id.displayName) 触发计时")
+            } catch {
+                failure = ProviderError.classifyFailure(provider: id, rawDetail: error.localizedDescription)
+            }
+            self?.finishTrigger(id, generation: nextGen, isManual: isManual, failure: failure)
+            self?.triggerTasksSettled += 1
+        }
+    }
+
+    private func finishTrigger(_ id: ProviderID, generation: UInt64, isManual: Bool, failure: ProviderError?) {
+        guard !isShutDown, preferences.isProviderEnabled(id), triggerGenerations[id] == generation else { return }
+        triggerTasks[id] = nil
+        triggerIsManual[id] = nil
+        let priorCooldown = triggerPreviousCooldownDate.removeValue(forKey: id) ?? nil
+
+        if let failure {
+            if failure.kind == .cancelled {
+                // SA-02: explicit cancellation restores prior cooldown so sleep/toggle-off never burns 30m cooldown.
+                preferences.setLastCountdownTriggerDate(priorCooldown, for: id)
+                triggerPhases[id] = nil
+                reconcileTriggerConfirmTimer()
+                onStatusSummaryChanged?()
+                return
+            }
+            let detail = failure.diagnosticDetail ?? "(no detail)"
+            Self.logger.warning(
+                "Provider \(id.rawValue, privacy: .public) countdown trigger failed [\(failure.kind.rawValue, privacy: .public)]: \(detail, privacy: .private)"
+            )
+            triggerPhases[id] = .failed(failure)
+            reconcileTriggerConfirmTimer()
+            onStatusSummaryChanged?()
+            if failure.kind == .authRequired {
+                refreshProvider(id, force: true, isManual: isManual)
+            }
+            return
+        }
+
+        let instant = clock()
+        now = instant
+        handledTriggerConfirmAt[id] = nil
+        preferences.setLastCountdownTriggerDate(instant, for: id)
+        preferences.setLastCountdownTriggerSuccessDate(instant, for: id)
+        triggerPhases[id] = .triggered(at: instant)
+        reconcileTriggerConfirmTimer()
+        onStatusSummaryChanged?()
+        refreshProvider(id, force: true, isManual: isManual)
+    }
+
+    private func cancelTrigger(_ id: ProviderID, keepTriggeredState: Bool = false) {
+        let hadRunningTask = triggerTasks[id] != nil
+        if hadRunningTask {
+            if let prior = triggerPreviousCooldownDate.removeValue(forKey: id) {
+                preferences.setLastCountdownTriggerDate(prior, for: id)
+            }
+        }
+        if keepTriggeredState {
+            guard hadRunningTask else { return }
+            triggerGenerations[id] = (triggerGenerations[id] ?? 0) &+ 1
+            triggerTasks[id]?.cancel()
+            triggerTasks[id] = nil
+            triggerIsManual[id] = nil
+            if triggerPhases[id]?.isTriggering == true {
+                triggerPhases[id] = nil
+            }
+            reconcileTriggerConfirmTimer()
+            return
+        }
+        triggerPreviousCooldownDate.removeValue(forKey: id)
+        handledTriggerConfirmAt[id] = nil
+        preferences.setLastCountdownTriggerSuccessDate(nil, for: id)
+        triggerGenerations[id] = (triggerGenerations[id] ?? 0) &+ 1
+        triggerTasks[id]?.cancel()
+        triggerTasks[id] = nil
+        triggerIsManual[id] = nil
+        triggerPhases[id] = nil
+        reconcileTriggerConfirmTimer()
+    }
+
+    /// Maximum age of an already-fetched snapshot to auto-trigger immediately when toggling「自动触发」ON (`SA-05`).
+    static let immediateAutoTriggerMaxSnapshotAge: TimeInterval = 60
+
+    /// Evaluates auto-trigger for currently eligible providers (called when the toggle turns on, or right after
+    /// `refreshTimerActive` becomes true on that toggle in menu-bar-icon-only mode, `RU-01`).
+    public func evaluateAutoTriggerNow() {
+        guard !isShutDown, preferences.autoTriggerCountdown, refreshTimerActive else { return }
+        let currentNow = clock()
+        for id in enabledProviderOrder {
+            guard triggerEligibility(for: id) == .eligible else { continue }
+            if liveFetchedProviders.contains(id),
+               let snap = state(for: id).snapshot,
+               currentNow.timeIntervalSince(snap.fetchedAt) < Self.immediateAutoTriggerMaxSnapshotAge
+            {
+                triggerCountdown(id, isManual: false)
+            } else if !state(for: id).isRefreshing,
+                      signInPhases[id] != .waiting,
+                      triggerPhases[id] == nil
+            {
+                refreshProvider(id, force: false)
+            }
+        }
+    }
+
+    private func handleAutoTriggerPreferenceChanged(_ enabled: Bool) {
+        guard !isShutDown else { return }
+        if enabled {
+            evaluateAutoTriggerNow()
+        } else {
+            for id in providerOrder where triggerIsManual[id] == false && triggerPhases[id]?.isTriggering == true {
+                cancelTrigger(id, keepTriggeredState: true)
+            }
+        }
+        onStatusSummaryChanged?()
+    }
+
     // MARK: - Refresh Orchestration (Generation-Guarded Per-Provider Tasks, R2-23)
 
     public func refreshAll(force: Bool = false, isManual: Bool = false) {
@@ -344,8 +596,8 @@ public final class UsageStore {
 
     public func refreshProvider(_ id: ProviderID, force: Bool = true, isManual: Bool = false) {
         guard !isShutDown, preferences.isProviderEnabled(id), let provider = providers[id] else { return }
-        // The login is being replaced right now: reading it could race with the CLI writing the new one (BL-033).
-        guard signInPhases[id] != .waiting else { return }
+        // Hold off while login or countdown trigger is running its CLI process (BL-033, BL-034).
+        guard signInPhases[id] != .waiting, triggerPhases[id]?.isTriggering != true else { return }
         if isManual {
             provider.prepareForManualRetry()
         }
@@ -393,9 +645,48 @@ public final class UsageStore {
 
     private func handleProviderSuccess(id: ProviderID, generation: UInt64, snapshot: ProviderSnapshot, requestedAt: Date) {
         guard !isShutDown, preferences.isProviderEnabled(id), providerGenerations[id] == generation else { return }
+        let hadRefreshError = lastRefreshErrors[id] != nil
         snapshotRequestedAt[id] = min(requestedAt, snapshot.fetchedAt)
+        liveFetchedProviders.insert(id)
         lastRefreshErrors[id] = nil
         signInPhases[id] = nil
+        handledTriggerConfirmAt[id] = nil
+        let eligibility = QuotaTriggerPolicy.eligibility(for: snapshot, error: nil)
+        let currentNow = clock()
+        var shouldAutoTrigger = false
+        switch eligibility {
+        case .notNeeded, .blockedByExhaustedWindow:
+            triggerPhases[id] = nil
+            preferences.setLastCountdownTriggerSuccessDate(nil, for: id)
+        case .eligible:
+            // SA-04: clear a stale auth-failure trigger phase once authentication/refresh succeeds.
+            if triggerPhases[id]?.failedError?.kind == .authRequired
+                || (hadRefreshError && triggerPhases[id]?.failedError != nil)
+            {
+                triggerPhases[id] = nil
+            }
+            if case let .triggered(at) = triggerPhases[id] {
+                if requestedAt >= at.addingTimeInterval(Self.triggerConfirmDelaySeconds) {
+                    preferences.setLastCountdownTriggerSuccessDate(nil, for: id)
+                    triggerPhases[id] = .failed(
+                        ProviderError(
+                            provider: id,
+                            kind: .processFailed,
+                            userMessage: "已发送触发消息，但倒计时尚未开始"
+                        )
+                    )
+                }
+            } else if triggerPhases[id] == nil,
+                      let lastSuccess = preferences.lastCountdownTriggerSuccessDate(for: id),
+                      lastSuccess <= currentNow,
+                      currentNow.timeIntervalSince(lastSuccess) < Self.triggerConfirmDelaySeconds
+            {
+                // SA-02: restore `.triggered` only from a confirmed succeeded trigger, never a cancelled/failed attempt.
+                triggerPhases[id] = .triggered(at: lastSuccess)
+            } else if preferences.autoTriggerCountdown && refreshTimerActive {
+                shouldAutoTrigger = true
+            }
+        }
         if var handled = handledResetDates[id] {
             let activeResetDates = Set(snapshot.groups.lazy.flatMap(\.windows).compactMap(\.resetState.date))
             handled.formIntersection(activeResetDates)
@@ -408,14 +699,18 @@ public final class UsageStore {
         states[id] = st
         providerTasks[id] = nil
         hasDirtyCache = true
-        now = clock()
+        now = currentNow
         onStatusSummaryChanged?()
         onProviderRefreshCompleted?(id, nil)
         reconcileClockTimerCadence()
         reconcileResetRefreshTimer()
+        reconcileTriggerConfirmTimer()
 
         if !isAnyRefreshing {
             persistCacheIfDirty()
+        }
+        if shouldAutoTrigger {
+            triggerCountdown(id, isManual: false)
         }
     }
 
@@ -437,6 +732,7 @@ public final class UsageStore {
         states[id] = st
         providerTasks[id] = nil
         now = clock()
+        reconcileTriggerConfirmTimer()
         onStatusSummaryChanged?()
         onProviderRefreshCompleted?(id, error)
 
@@ -455,17 +751,25 @@ public final class UsageStore {
         }
         states[id] = st
         providerTasks[id] = nil
+        reconcileTriggerConfirmTimer()
         onStatusSummaryChanged?()
         if !isAnyRefreshing {
             persistCacheIfDirty()
         }
     }
 
-    /// Cancels all in-flight refreshes while preserving existing cached snapshots (used on sleep/lock, R3-07, R4-14).
+    /// Cancels all in-flight refreshes and in-flight triggers while preserving cached snapshots (sleep/lock, R3-07, BL-034).
     public func cancelInFlightRefreshes() {
+        liveFetchedProviders.removeAll()
         var cancelledAny = false
-        for id in providerOrder where cancelInFlightRefresh(id) {
-            cancelledAny = true
+        for id in providerOrder {
+            if cancelInFlightRefresh(id) {
+                cancelledAny = true
+            }
+            if triggerTasks[id] != nil {
+                cancelTrigger(id, keepTriggeredState: true)
+                cancelledAny = true
+            }
         }
         if cancelledAny {
             onStatusSummaryChanged?()
@@ -482,8 +786,9 @@ public final class UsageStore {
         task.cancel()
         providerTasks[id] = nil
         providerGenerations[id] = (providerGenerations[id] ?? 0) &+ 1
-        // The cancelled request may have been a reset's extra refresh: let it run again on resume (BL-026).
+        // The cancelled request may have been a reset or trigger-confirm refresh: let it run again on resume (BL-026, SA-01).
         handledResetDates[id] = nil
+        handledTriggerConfirmAt[id] = nil
         var st = state(for: id)
         st.isRefreshing = false
         if st.status == .loading {
@@ -540,6 +845,7 @@ public final class UsageStore {
             refreshTimer = nil
         }
         reconcileResetRefreshTimer()
+        reconcileTriggerConfirmTimer()
     }
 
     public func shutdown() {
@@ -553,6 +859,10 @@ public final class UsageStore {
             preferences.removeRefreshIntervalObserver(obsID)
             refreshIntervalObserverID = nil
         }
+        if let obsID = autoTriggerObserverID {
+            preferences.removeAutoTriggerCountdownObserver(obsID)
+            autoTriggerObserverID = nil
+        }
         clockTimer?.invalidate()
         clockTimer = nil
         refreshTimer?.invalidate()
@@ -560,12 +870,18 @@ public final class UsageStore {
         resetRefreshTimer?.invalidate()
         resetRefreshTimer = nil
         resetRefreshTarget = nil
+        triggerConfirmTimer?.invalidate()
+        triggerConfirmTimer = nil
+        triggerConfirmTarget = nil
         for task in providerTasks.values {
             task.cancel()
         }
         providerTasks.removeAll()
         for id in providerOrder {
             cancelSignIn(id)
+            // RC-01: keep persisted `lastTriggerSuccessTimestamps` across clean quit/restart so `.triggered(at:)`
+            // restores on relaunch within 5 minutes, while still cancelling any in-flight trigger & restoring cooldown.
+            cancelTrigger(id, keepTriggeredState: true)
         }
         persistCacheIfDirty(synchronously: true)
     }
@@ -772,14 +1088,91 @@ public final class UsageStore {
         reconcileResetRefreshTimer()
     }
 
+    // MARK: - Follow-Up Confirm Refresh After Countdown Trigger (BL-034)
+
+    /// Minimum delay before firing an already-overdue trigger confirm (stays past AppDelegate's 2.5s wake debounce, SA-01).
+    static let minimumTriggerConfirmDelaySeconds: TimeInterval = 5.0
+
+    /// When the pending post-trigger confirm refresh is due (in `clock()` timebase, exposed for tests).
+    var scheduledTriggerConfirmDate: Date? {
+        triggerConfirmTimer != nil ? triggerConfirmTarget : nil
+    }
+
+    private func reconcileTriggerConfirmTimer() {
+        let currentNow = clock()
+        var target: Date?
+        if refreshTimerActive && !isShutDown {
+            for id in enabledProviderOrder {
+                guard case let .triggered(at) = triggerPhases[id],
+                      handledTriggerConfirmAt[id] != at,
+                      !state(for: id).isRefreshing
+                else { continue }
+                let due = at.addingTimeInterval(Self.triggerConfirmDelaySeconds)
+                target = min(target ?? due, due)
+            }
+        }
+        guard let target else {
+            triggerConfirmTimer?.invalidate()
+            triggerConfirmTimer = nil
+            triggerConfirmTarget = nil
+            return
+        }
+        if triggerConfirmTimer != nil, let pending = triggerConfirmTarget,
+           pending == target || (pending <= currentNow && target <= currentNow)
+        {
+            return
+        }
+        triggerConfirmTimer?.invalidate()
+        triggerConfirmTarget = target
+        // SA-01: schedule relative to wall-clock `Date()` (like `restartAutoRefreshTimer`) so past mock clocks
+        // never spin RunLoop.main, and overdue wake confirms wait safely past the 2.5s Wi-Fi reconnect debounce.
+        let delay = max(Self.minimumTriggerConfirmDelaySeconds, target.timeIntervalSince(currentNow))
+        let timer = Timer(fire: Date().addingTimeInterval(delay), interval: 0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.fireTriggerConfirmRefresh()
+            }
+        }
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        triggerConfirmTimer = timer
+    }
+
+    /// Refreshes providers still waiting past the 5-minute settle window to confirm whether their countdown started.
+    func fireTriggerConfirmRefresh() {
+        triggerConfirmTimer?.invalidate()
+        triggerConfirmTimer = nil
+        triggerConfirmTarget = nil
+        guard !isShutDown, refreshTimerActive else { return }
+        let instant = clock()
+        now = instant
+        for id in enabledProviderOrder {
+            guard case let .triggered(at) = triggerPhases[id],
+                  at.addingTimeInterval(Self.triggerConfirmDelaySeconds) <= instant,
+                  handledTriggerConfirmAt[id] != at,
+                  !state(for: id).isRefreshing
+            else { continue }
+            handledTriggerConfirmAt[id] = at
+            refreshProvider(id, force: false)
+        }
+        reconcileTriggerConfirmTimer()
+    }
+
     // MARK: - Cache
 
     private func loadCache() {
         guard let cached = cacheStore.load() else { return }
+        let currentNow = clock()
         for id in providerOrder {
             guard let snap = cached.snapshots[id], let provider = providers[id] else { continue }
             if let migrated = provider.migrateCachedSnapshot(snap) {
                 states[id] = ProviderRuntimeState(snapshot: migrated, status: .ready, isRefreshing: false)
+                if QuotaTriggerPolicy.eligibility(for: migrated, error: nil) == .eligible,
+                   let lastSuccess = preferences.lastCountdownTriggerSuccessDate(for: id),
+                   lastSuccess <= currentNow,
+                   currentNow.timeIntervalSince(lastSuccess) < Self.triggerConfirmDelaySeconds
+                {
+                    triggerPhases[id] = .triggered(at: lastSuccess)
+                }
                 if migrated != snap {
                     hasDirtyCache = true
                 }

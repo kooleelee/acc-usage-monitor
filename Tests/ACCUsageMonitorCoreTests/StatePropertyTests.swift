@@ -433,17 +433,21 @@ struct StatePropertyTests {
 
     // MARK: Shared menu (F-11, BL-004, BL-019)
 
-    @Test("F-11 / BL-004 (proof): for every combination of services, window level, card style, interval and toggles, each radio submenu has exactly one check, “全部开启” is checked only when all three are on, and refresh is offered only with a service on")
+    @Test("F-11 / BL-004 / BL-034 (proof): for every combination of services, window level, card style, interval and toggles, each radio submenu has exactly one check, “全部开启” is checked only when all three are on, auto-trigger check mirrors preference, and refresh is offered only with a service on")
     @MainActor
     func sharedMenuProof() {
         let all = ProviderID.allCases
-        var cases: [(Int, WidgetPinMode, WidgetCardStyle, Int, Bool, Bool)] = []
+        var cases: [(Int, WidgetPinMode, WidgetCardStyle, Int, Bool, Bool, Bool)] = []
         for mask in 0..<(1 << all.count) {
             for pin in WidgetPinMode.allCases {
                 for style in WidgetCardStyle.allCases {
                     for interval in AppPreferences.refreshIntervalPresets {
                         for visible in [false, true] {
-                            for percent in [false, true] { cases.append((mask, pin, style, interval, visible, percent)) }
+                            for percent in [false, true] {
+                                for autoTrigger in [false, true] {
+                                    cases.append((mask, pin, style, interval, visible, percent, autoTrigger))
+                                }
+                            }
                         }
                     }
                 }
@@ -457,13 +461,14 @@ struct StatePropertyTests {
             isProviderInstalled: { _ in true }, autoStartTimers: false
         )
         defer { store.shutdown() }
-        proveForAll(cases) { (c: (Int, WidgetPinMode, WidgetCardStyle, Int, Bool, Bool)) -> Bool in
+        proveForAll(cases) { (c: (Int, WidgetPinMode, WidgetCardStyle, Int, Bool, Bool, Bool)) -> Bool in
             let enabled = Set(all.enumerated().filter { c.0 & (1 << $0.offset) != 0 }.map(\.element))
             prefs.enabledProviders = enabled
             prefs.pinMode = c.1
             prefs.cardStyle = c.2
             prefs.refreshIntervalMinutes = c.3
             prefs.showPercentInMenuBar = c.5
+            prefs.autoTriggerCountdown = c.6
             let entries = AppMenuModel.entries(store: store, isWidgetVisible: c.4)
 
             func submenu(_ title: String) -> [AppMenuEntry] {
@@ -475,13 +480,18 @@ struct StatePropertyTests {
             }
             guard checks(submenu("窗口层级")) == [c.1.title],
                   checks(submenu("卡片样式")) == [c.2.title],
-                  checks(submenu("自动刷新频率")) == ["每 \(c.3) 分钟"]
+                  checks(submenu("自动刷新频率")) == ["每 \(c.3) 分钟"],
+                  checks(submenu("满额触发计时")) == [c.6 ? "自动触发" : "仅手动触发"]
             else { return false }
             let services = checks(submenu("监控服务"))
             let expectedServices = all.filter(enabled.contains).map(\.displayName) + (enabled.count == all.count ? ["全部开启"] : [])
             guard services == expectedServices else { return false }
             guard case let .item(refreshTitle, _, refreshEnabled, _) = entries[0] else { return false }
             guard refreshTitle == "立即刷新", refreshEnabled == !enabled.isEmpty else { return false }
+            // Top-level entries stay checkmark-free so the main menu width never expands.
+            for e in entries {
+                if case let .item(_, _, _, checked) = e, checked != nil { return false }
+            }
             let titles = entries.compactMap(\.title)
             return titles.contains(c.4 ? "隐藏桌面小组件" : "显示桌面小组件") && titles.contains(c.5 ? "隐藏菜单栏额度" : "显示菜单栏额度")
         }

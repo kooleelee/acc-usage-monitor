@@ -25,6 +25,19 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     static let authStatusArguments = ["auth", "status", "--json"]
     /// Opens the browser by itself and waits for its callback; works without a terminal (verified on 2.1.358, BL-033).
     static let signInArguments = ["auth", "login"]
+    /// Minimal isolated message to start an untouched 5-hour quota window (BL-034). Replaces the default system prompt
+    /// and disables tools/settings/MCP/slash commands/session persistence so token cost is minimal and history stays clean.
+    static let triggerArguments = [
+        "-p", "ok",
+        "--system-prompt", "Reply with ok.",
+        "--output-format", "json",
+        "--no-session-persistence",
+        "--setting-sources", "",
+        "--strict-mcp-config",
+        "--tools", "",
+        "--disable-slash-commands",
+        "--effort", "low"
+    ]
     /// Background runs never send error reports or self-update; verified not to affect live `/usage` data.
     static let quietEnvironment = ["DISABLE_ERROR_REPORTING": "1", "DISABLE_AUTOUPDATER": "1"]
     static let maxUsageOutputBytes = 262_144 // 256 KB
@@ -74,14 +87,16 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         var lastAuth: ClaudeAuthStatus?
         /// When `lastAuth` was read; within `authReuseSeconds` a run may answer before claude exits (BL-028).
         var lastAuthAt: Date?
-        /// The previous run's claude process, still finishing on its own after its answer was used (BL-028). The next
-        /// run waits for it, so two claude processes never overlap.
-        var tail: Task<Void, Never>?
+        /// The previous run's claude process (or an exclusive sign-in / trigger run), still finishing on its own
+        /// (BL-028, BL-034). The next run waits for it, so two claude processes never overlap.
+        var tail: (id: UInt64, task: Task<Void, Never>)?
+        var nextTailID: UInt64 = 0
     }
 
     private let timeoutSeconds: TimeInterval
     private let authTimeoutSeconds: TimeInterval
     private let signInTimeoutSeconds: TimeInterval
+    private let triggerTimeoutSeconds: TimeInterval
     private let customExecutablePath: String?
     private let allowTempExecutableForTesting: Bool
     private let testSourceEnv: [String: String]?
@@ -90,10 +105,11 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     private let authReuseSeconds: TimeInterval
     private let runState = OSAllocatedUnfairLock(initialState: RunState())
 
-    public init(timeoutSeconds: TimeInterval = 30, customExecutablePath: String? = nil) {
+    public init(timeoutSeconds: TimeInterval = 30, triggerTimeoutSeconds: TimeInterval = 35, customExecutablePath: String? = nil) {
         self.timeoutSeconds = timeoutSeconds
         self.authTimeoutSeconds = 10
         self.signInTimeoutSeconds = 300
+        self.triggerTimeoutSeconds = triggerTimeoutSeconds
         self.customExecutablePath = customExecutablePath
         self.allowTempExecutableForTesting = false
         self.testSourceEnv = nil
@@ -104,6 +120,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         timeoutSeconds: TimeInterval = 30,
         authTimeoutSeconds: TimeInterval = 10,
         signInTimeoutSeconds: TimeInterval = 300,
+        triggerTimeoutSeconds: TimeInterval = 35,
         testExecutablePath: String,
         testSourceEnv: [String: String]? = nil,
         authReuseSeconds: TimeInterval = 3600
@@ -111,6 +128,7 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.authTimeoutSeconds = authTimeoutSeconds
         self.signInTimeoutSeconds = signInTimeoutSeconds
+        self.triggerTimeoutSeconds = triggerTimeoutSeconds
         self.authReuseSeconds = authReuseSeconds
         self.customExecutablePath = testExecutablePath
         self.allowTempExecutableForTesting = true
@@ -175,47 +193,143 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
     }
 
     public var supportsSignIn: Bool { true }
+    public var supportsCountdownTrigger: Bool { true }
+
+    /// Serializes exclusive CLI operations (`signIn`, `triggerCountdown`) against `/usage` and each other so two
+    /// `claude` processes never overlap or race on token renewal (BL-015, BL-033, BL-034).
+    private func runSerializedExclusive<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
+        while true {
+            if let running = runState.withLock({ $0.inFlight }) { _ = await running.result }
+            if let previous = runState.withLock({ $0.tail?.task }) { await previous.value }
+            if Task.isCancelled { throw ProviderError.from(.cancelled, provider: .claudeCode) }
+
+            let latch = CompletionLatch()
+            let claimedID: UInt64? = runState.withLock { s in
+                guard s.inFlight == nil, s.tail == nil else { return nil }
+                s.nextTailID &+= 1
+                let id = s.nextTailID
+                s.tail = (id, Task { await latch.wait() })
+                return id
+            }
+            if let tid = claimedID {
+                defer {
+                    runState.withLock { s in
+                        if s.tail?.id == tid { s.tail = nil }
+                    }
+                    latch.signal()
+                }
+                return try await operation()
+            }
+        }
+    }
 
     /// Runs `claude auth login`: Claude Code opens the browser page, receives the answer and stores the login itself.
     /// This app only waits for it to exit. The caller holds back `fetch()` meanwhile; a `/usage` run that is still
     /// finishing is waited for, so two claude processes never write the login at the same time. Cancelling (or the
     /// timeout, e.g. the page was closed) stops the waiting process and leaves the previous login as it was.
     public func signIn() async throws {
-        if let running = runState.withLock({ $0.inFlight }) { _ = await running.result }
-        if let previous = runState.withLock({ $0.tail }) { await previous.value }
-        if Task.isCancelled { throw ProviderError.from(.cancelled, provider: .claudeCode) }
+        try await runSerializedExclusive {
+            let resolved = try resolveExecutable()
+            let result: ProcessResult
+            do {
+                result = try await ProcessRunner.runOneShot(
+                    executablePath: resolved.executablePath,
+                    arguments: Self.signInArguments,
+                    environment: childEnvironment(for: resolved),
+                    timeoutSeconds: signInTimeoutSeconds,
+                    maxStdoutBytes: Self.maxAuthOutputBytes,
+                    currentDirectoryPath: Self.preparedWorkingDirectory() ?? "/"
+                )
+            } catch ProcessRunnerError.timeout {
+                throw ProviderError(provider: .claudeCode, kind: .timeout, userMessage: "等了太久没有完成登录")
+            } catch let err as ProcessRunnerError {
+                throw ProviderError.from(err, provider: .claudeCode)
+            }
+            guard result.exitCode == 0 else {
+                // stdout holds the sign-in link, so only stderr is kept as the detail.
+                let detail = result.safeStderrText
+                throw ProviderError(
+                    provider: .claudeCode,
+                    kind: .processFailed,
+                    userMessage: "登录没有完成",
+                    diagnosticDetail: detail.isEmpty ? nil : detail
+                )
+            }
+            // The new login may be another account: read its plan again.
+            runState.withLock { s in
+                s.lastAuth = nil
+                s.lastAuthAt = nil
+            }
+        }
+    }
 
+    /// Sends a minimal isolated prompt via `claude -p` to start an untouched 5-hour quota window (BL-034).
+    /// Detached like `/usage` (`PA-04`): if the caller cancels (sleep / toggle off / disable), it surfaces `.cancelled`
+    /// while letting the running `claude` process exit on its own (bounded by `triggerTimeoutSeconds`), keeping `tail`
+    /// held until exit so two `claude` processes never overlap or interrupt OAuth token renewal.
+    public func triggerCountdown() async throws {
         let resolved = try resolveExecutable()
+        let environment = childEnvironment(for: resolved)
+        let workingDirectory = Self.preparedWorkingDirectory() ?? "/"
+
+        let triggerTask: Task<ProcessResult, Error> = try await {
+            while true {
+                if let running = runState.withLock({ $0.inFlight }) { _ = await running.result }
+                if let previous = runState.withLock({ $0.tail?.task }) { await previous.value }
+                if Task.isCancelled { throw ProviderError.from(.cancelled, provider: .claudeCode) }
+
+                let claimed: Task<ProcessResult, Error>? = runState.withLock { s in
+                    guard s.inFlight == nil, s.tail == nil else { return nil }
+                    s.nextTailID &+= 1
+                    let tid = s.nextTailID
+                    let childTask = Task.detached(priority: .utility) { [triggerTimeoutSeconds] in
+                        try await ProcessRunner.runOneShot(
+                            executablePath: resolved.executablePath,
+                            arguments: Self.triggerArguments,
+                            environment: environment,
+                            timeoutSeconds: triggerTimeoutSeconds,
+                            maxStdoutBytes: Self.maxUsageOutputBytes,
+                            currentDirectoryPath: workingDirectory
+                        )
+                    }
+                    let tailTask = Task.detached(priority: .utility) { [weak self] in
+                        _ = try? await childTask.value
+                        self?.runState.withLock { st in
+                            if st.tail?.id == tid { st.tail = nil }
+                        }
+                    }
+                    s.tail = (tid, tailTask)
+                    return childTask
+                }
+                if let claimed { return claimed }
+            }
+        }()
+
         let result: ProcessResult
         do {
-            result = try await ProcessRunner.runOneShot(
-                executablePath: resolved.executablePath,
-                arguments: Self.signInArguments,
-                environment: childEnvironment(for: resolved),
-                timeoutSeconds: signInTimeoutSeconds,
-                maxStdoutBytes: Self.maxAuthOutputBytes,
-                currentDirectoryPath: Self.preparedWorkingDirectory() ?? "/"
-            )
+            result = try await triggerTask.value
         } catch ProcessRunnerError.timeout {
-            throw ProviderError(provider: .claudeCode, kind: .timeout, userMessage: "等了太久没有完成登录")
+            throw ProviderError(provider: .claudeCode, kind: .timeout, userMessage: "触发 Claude Code 计时超时")
         } catch let err as ProcessRunnerError {
+            if Task.isCancelled {
+                throw ProviderError.from(.cancelled, provider: .claudeCode)
+            }
             throw ProviderError.from(err, provider: .claudeCode)
+        } catch {
+            if Task.isCancelled {
+                throw ProviderError.from(.cancelled, provider: .claudeCode)
+            }
+            throw error
         }
-        guard result.exitCode == 0 else {
-            // stdout holds the sign-in link, so only stderr is kept as the detail.
-            let detail = result.safeStderrText
-            throw ProviderError(
-                provider: .claudeCode,
-                kind: .processFailed,
-                userMessage: "登录没有完成",
-                diagnosticDetail: detail.isEmpty ? nil : detail
-            )
+        if Task.isCancelled {
+            throw ProviderError.from(.cancelled, provider: .claudeCode)
         }
-        // The new login may be another account: read its plan again.
-        runState.withLock { s in
-            s.lastAuth = nil
-            s.lastAuthAt = nil
-        }
+        try Self.parseTriggerOutput(
+            stdout: result.stdout,
+            stderr: result.stderr,
+            exitCode: result.exitCode,
+            stderrTruncated: result.stderrTruncated
+        )
     }
 
     private func childEnvironment(for resolved: ResolvedExecutable) -> [String: String] {
@@ -257,11 +371,11 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
 
     private func runOnce(generation: UInt64) async throws -> ProviderSnapshot {
         try abortIfNoWaiters(generation: generation)
-        // Never start while the previous claude process is still finishing (sequential, like `auth status` below).
-        if let previous = runState.withLock({ $0.tail }) {
+        // Never start while the previous claude process (or an exclusive sign-in / trigger) is still running.
+        while let previous = runState.withLock({ $0.tail?.task }) {
             await previous.value
+            try abortIfNoWaiters(generation: generation)
         }
-        try abortIfNoWaiters(generation: generation)
         let resolved = try resolveExecutable()
         let environment = childEnvironment(for: resolved)
         // Fail closed to `/` rather than inheriting the caller's cwd (e.g. a project dir when `--probe` runs in a shell).
@@ -300,8 +414,19 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
             )
         }
         if case let .answered(snapshot) = await gate.wait() {
-            let tail = Task.detached(priority: .utility) { _ = try? await usageRun.value }
-            runState.withLock { $0.tail = tail }
+            // PA-01: allocate tid, spawn tail, and publish `s.tail` inside one lock so a fast-exiting `usageRun`
+            // can never clear `s.tail` before it is published and leave a permanently completed `s.tail` behind.
+            runState.withLock { s in
+                s.nextTailID &+= 1
+                let tid = s.nextTailID
+                let tail = Task.detached(priority: .utility) { [weak self] in
+                    _ = try? await usageRun.value
+                    self?.runState.withLock { st in
+                        if st.tail?.id == tid { st.tail = nil }
+                    }
+                }
+                s.tail = (tid, tail)
+            }
             return snapshot
         }
 
@@ -405,22 +530,33 @@ public final class ClaudeCodeProvider: UsageProvider, Sendable {
 
     /// Private empty working directory (`0700`, owned by us, not a symlink) so no project files are in scope.
     static func preparedWorkingDirectory() -> String? {
-        let path = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("\(Sanitizer.validatedBundleIdentifier()).claude-cli", isDirectory: true)
-            .path
-        if mkdir(path, 0o700) != 0 && errno != EEXIST { return nil }
-        var st = stat()
-        guard lstat(path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFDIR,
-              st.st_uid == getuid(),
-              (st.st_mode & 0o077) == 0
-        else {
-            return nil
-        }
-        return path
+        ProcessRunner.preparedIsolatedWorkingDirectory(suffix: "claude-cli")
     }
 
     // MARK: - Pure Testable Parsers
+
+    static func parseTriggerOutput(
+        stdout: Data,
+        stderr: Data,
+        exitCode: Int32,
+        stderrTruncated: Bool = false
+    ) throws {
+        let candidates = decodeJSONObjects(ClaudeCLIResultDTO.self, from: stdout, where: \.hasPayload)
+        let dto = candidates.last(where: \.isCommandResult) ?? candidates.last
+        if exitCode == 0, dto?.isError != true {
+            return
+        }
+        let snippet = (dto?.result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stderrText = BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
+        var detail = snippet.isEmpty ? stderrText : snippet
+        if detail.isEmpty, dto == nil {
+            detail = (String(data: stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if detail.isEmpty {
+            detail = "claude 退出码 \(exitCode)"
+        }
+        throw ProviderError.classifyFailure(provider: .claudeCode, rawDetail: detail, exitCode: exitCode)
+    }
 
     static func parseAuthStatus(_ data: Data) -> ClaudeAuthStatus? {
         guard let dto = decodeJSONObjects(ClaudeAuthStatusDTO.self, from: data, where: \.hasPayload).last else {
@@ -890,6 +1026,37 @@ private final class EarlyAnswerGate: Sendable {
                 return nil
             }
             if let ready { continuation.resume(returning: ready) }
+        }
+    }
+}
+
+/// One-shot broadcast latch used to serialize exclusive `claude` CLI runs (sign-in / trigger) against `/usage`.
+private final class CompletionLatch: Sendable {
+    private struct State: Sendable {
+        var done = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func signal() {
+        let waiters = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+            guard !s.done else { return [] }
+            s.done = true
+            defer { s.waiters.removeAll() }
+            return s.waiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let alreadyDone = state.withLock { s -> Bool in
+                if s.done { return true }
+                s.waiters.append(continuation)
+                return false
+            }
+            if alreadyDone { continuation.resume() }
         }
     }
 }

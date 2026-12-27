@@ -31,6 +31,7 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 - **Minimal text.** Only the `5小时 | 每周` (5-hour | weekly) column labels and `Codex` / `Claude` / `Agy`. The update time and refresh button appear on hover; the plan is in the tooltip.
 - **Two card styles** (menu 「卡片样式」): standard, or a tiny vertical mini card with only icons and numbers. The card follows the system light/dark appearance and can sit on the desktop or float above windows.
 - **One click to sign in to Claude again.** When your Claude login ends, click 「登录」 (Sign in) on the widget, the Claude icon, or the error row in the menu bar menu. The browser opens, and your quota refreshes once you finish. Hover to see whether the login reached its time limit or stopped working early. For Codex and Antigravity, a click copies the sign-in command.
+- **Start an untouched 5-hour countdown (optional).** When a service's 5-hour quota is at 100% with no countdown yet (and its weekly quota is not exhausted), hover and click the 5-hour tile (or click the service row in the menu bar menu) to send a minimal isolated message that starts the timer. You can also switch 「满额触发计时」 to 「自动触发」 in the menu (defaults to manual only; applies to all enabled services, keeps refreshing and auto-triggering while the display sleeps or the screen is locked as long as the Mac stays awake, and enforces a 30-minute cooldown). The card's resting appearance is unchanged.
 - **Menu bar strip**: each service's icon with its 5-hour/weekly numbers, e.g. `92/28`, coloured by the same five steps.
 - **Low power use.** The timers adapt to what's shown, stop while the screen is locked or the Mac sleeps, and refresh after wake. The app refreshes once on its own after a quota resets.
 
@@ -85,6 +86,7 @@ Click the quota strip in the menu bar, right-click the widget, or hover over the
 | 卡片样式 → 标准 / 极简 | Card style → standard / mini |
 | 窗口层级 → 贴在桌面（窗口下方）/ 始终置顶（窗口上方） | Window level → on the desktop (below windows) / always on top (above windows) |
 | 自动刷新频率 → 每 N 分钟 | Auto-refresh → every N minutes |
+| 满额触发计时 → 仅手动触发 / 自动触发 | Start untouched 5-hour countdown → manual only (default) / automatic |
 | 退出 | Quit |
 
 ## Build, test and run
@@ -112,16 +114,16 @@ If you installed from Releases, run `/Applications/ACC用量监测.app/Contents/
 ## Privacy
 
 - **The app itself makes no network requests.** It collects and uploads nothing and has no analytics. All quota data comes from the official CLIs already signed in on your Mac:
-  - Codex: `codex app-server --stdio`, calling only the rate-limit read.
-  - Claude Code: `claude -p "/usage"` (a local command that costs no tokens; if a Claude Code version ever hands it to the model instead, the app pauses automatic queries as soon as it notices, so at most one query is spent) and `claude auth status --json` (only the sign-in state and plan are parsed; e-mail and other fields are neither parsed nor stored). When the login has ended, `claude auth login` runs only if you click to sign in; it opens the browser and stores the login itself.
-  - Antigravity: `agy usage --json`.
+  - Codex: `codex app-server --stdio`, calling only the rate-limit read. Only when you click to start a countdown or enable auto-trigger does it run an ephemeral, read-only `codex exec` with a minimal prompt.
+  - Claude Code: `claude -p "/usage"` (a local command that costs no tokens; if a Claude Code version ever hands it to the model instead, the app pauses automatic queries as soon as it notices, so at most one query is spent) and `claude auth status --json` (only the sign-in state and plan are parsed; e-mail and other fields are neither parsed nor stored). When the login has ended, `claude auth login` runs only if you click to sign in; it opens the browser and stores the login itself. Only when you click to start a countdown or enable auto-trigger does it send a minimal isolated `claude -p` prompt (no tools, no settings, no saved session).
+  - Antigravity: `agy usage --json`. Only when you click to start a countdown or enable auto-trigger does it query `agy models` to pick the lightest Gemini model, send a minimal prompt, and clean up the temporary conversation.
 - Those CLIs contact their own official servers as they normally do. The app doesn't change that, except that it turns off Claude Code's error reporting and auto-update, and Antigravity's auto-update, for its own queries.
 - **No credentials are read**, the Keychain is never touched, and you never enter accounts, cookies or keys. This holds since v1.3.0; earlier versions read Claude's credentials directly (see the [CHANGELOG](CHANGELOG.md)).
 - The CLIs get only an allow-listed set of environment variables (such as `HOME`, `PATH` and proxy settings). Other variables in your shell, such as API keys, are not passed on.
 - Local data, none of it account information:
   - a quota cache (including the plan name and the date your Claude login ends, which is used only to explain why a login stopped working) and a single-instance lock file, in the app's folder under `~/Library/Application Support/`, readable by your user only;
-  - UI settings (enabled services, refresh interval, window level and position) in the system preferences;
-  - an empty private temporary folder used when querying Claude.
+  - UI settings (enabled services, refresh interval, auto-trigger switch and cooldown timestamps, window level and position) in the system preferences;
+  - empty private temporary folders used when querying Claude or running isolated countdown triggers.
 - Sensitive values in system logs are marked private. Error messages are redacted before display: e-mail addresses, user names in paths and tokens are removed.
 
 ## Contributing

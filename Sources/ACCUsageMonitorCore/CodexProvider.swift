@@ -4,6 +4,7 @@ import Darwin
 public struct CodexProvider: UsageProvider, Sendable {
     public let id: ProviderID = .codex
     public let timeoutSeconds: TimeInterval
+    public let triggerTimeoutSeconds: TimeInterval
     public let customExecutablePath: String?
     public let clientVersion: String
     let allowTempExecutableForTesting: Bool
@@ -11,13 +12,16 @@ public struct CodexProvider: UsageProvider, Sendable {
     private static let maxLineBytes = 262_144          // 256 KB per JSON-RPC line
     private static let maxTotalStdoutBytes = 1_048_576 // 1 MB total stdout
     private static let maxLines = 500
+    private static let maxTriggerStdoutBytes = 262_144 // 256 KB
 
     public init(
         timeoutSeconds: TimeInterval = 20,
+        triggerTimeoutSeconds: TimeInterval = 45,
         customExecutablePath: String? = nil,
         clientVersion: String? = nil
     ) {
         self.timeoutSeconds = timeoutSeconds
+        self.triggerTimeoutSeconds = triggerTimeoutSeconds
         self.customExecutablePath = customExecutablePath
         self.clientVersion = clientVersion
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
@@ -27,13 +31,172 @@ public struct CodexProvider: UsageProvider, Sendable {
 
     init(
         timeoutSeconds: TimeInterval = 20,
+        triggerTimeoutSeconds: TimeInterval = 45,
         testExecutablePath: String,
         clientVersion: String = "1.0.0-test"
     ) {
         self.timeoutSeconds = timeoutSeconds
+        self.triggerTimeoutSeconds = triggerTimeoutSeconds
         self.customExecutablePath = testExecutablePath
         self.clientVersion = clientVersion
         self.allowTempExecutableForTesting = true
+    }
+
+    public var supportsCountdownTrigger: Bool { true }
+
+    static func triggerArguments(workingDirectory: String) -> [String] {
+        [
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "--web-search", "disabled",
+            "--no-read-memories",
+            "--no-subagents",
+            "--reasoning-summary", "none",
+            "--effort", "low",
+            "--verbosity", "low",
+            "--color", "never",
+            "--json",
+            "-C", workingDirectory,
+            "Reply with ok."
+        ]
+    }
+
+    /// Minimal fallback flag set for older Codex CLI releases that lack newer isolation flags.
+    static func fallbackTriggerArguments(workingDirectory: String) -> [String] {
+        [
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "--color", "never",
+            "--json",
+            "-C", workingDirectory,
+            "Reply with ok."
+        ]
+    }
+
+    /// Sends a minimal ephemeral message via `codex exec` to start an untouched 5-hour quota window (BL-034).
+    public func triggerCountdown() async throws {
+        guard let resolved = CLIEnvironment.resolveProviderExecutable(
+            named: "codex",
+            customPath: customExecutablePath,
+            allowTempForTesting: allowTempExecutableForTesting
+        ) else {
+            throw ProviderError(
+                provider: .codex,
+                kind: .cliNotFound,
+                userMessage: "未找到 codex 命令行，请确认已安装 Codex（应用从访达打开时读不到终端里的 PATH，只在常用目录查找）"
+            )
+        }
+
+        let workingDirectory = ProcessRunner.preparedIsolatedWorkingDirectory(suffix: "codex-trigger")
+            ?? ProcessRunner.neutralWorkingDirectory
+        let environment = CLIEnvironment.whitelistedEnvironment(extraSafePathDirs: resolved.extraSafePathDirs)
+
+        func runExec(arguments: [String]) async throws -> ProcessResult {
+            do {
+                return try await ProcessRunner.runOneShot(
+                    executablePath: resolved.executablePath,
+                    arguments: arguments,
+                    environment: environment,
+                    timeoutSeconds: triggerTimeoutSeconds,
+                    maxStdoutBytes: Self.maxTriggerStdoutBytes,
+                    currentDirectoryPath: workingDirectory
+                )
+            } catch ProcessRunnerError.timeout {
+                throw ProviderError(provider: .codex, kind: .timeout, userMessage: "触发 Codex 计时超时")
+            } catch let err as ProcessRunnerError {
+                throw ProviderError.from(err, provider: .codex)
+            }
+        }
+
+        var result = try await runExec(arguments: Self.triggerArguments(workingDirectory: workingDirectory))
+        if Self.isUnsupportedFlagError(
+            exitCode: result.exitCode,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            stderrTruncated: result.stderrTruncated
+        ) {
+            result = try await runExec(arguments: Self.fallbackTriggerArguments(workingDirectory: workingDirectory))
+        }
+
+        try Self.parseTriggerOutput(
+            stdout: result.stdout,
+            stderr: result.stderr,
+            exitCode: result.exitCode,
+            stderrTruncated: result.stderrTruncated
+        )
+    }
+
+    static func isUnsupportedFlagError(
+        exitCode: Int32,
+        stdout: Data,
+        stderr: Data,
+        stderrTruncated: Bool = false
+    ) -> Bool {
+        guard exitCode != 0 else { return false }
+        let combined = (
+            BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
+            + "\n"
+            + (String(data: stdout, encoding: .utf8) ?? "")
+        ).lowercased()
+        return combined.contains("unexpected argument")
+            || combined.contains("unrecognized option")
+            || combined.contains("unknown flag")
+            || combined.contains("unknown option")
+    }
+
+    static func parseTriggerOutput(
+        stdout: Data,
+        stderr: Data,
+        exitCode: Int32,
+        stderrTruncated: Bool = false
+    ) throws {
+        let decoder = JSONDecoder()
+        var eventError: String?
+        var sawTurnCompleted = false
+        var sawTurnFailed = false
+        if let outText = String(data: stdout, encoding: .utf8) {
+            for rawLine in outText.split(whereSeparator: \.isNewline) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard line.hasPrefix("{"), let data = line.data(using: .utf8),
+                      let event = try? decoder.decode(CodexExecEventDTO.self, from: data)
+                else { continue }
+                let type = event.type?.lowercased()
+                if type == "turn.completed" {
+                    // PA-02: transient `{"type":"error","message":"Reconnecting..."}` events may precede recovery.
+                    sawTurnCompleted = true
+                    eventError = nil
+                } else if type == "turn.failed" {
+                    sawTurnFailed = true
+                    let msg = (event.error?.message ?? event.message)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    eventError = (msg?.isEmpty == false) ? msg : "turn.failed"
+                } else if type == "error" {
+                    let msg = (event.error?.message ?? event.message)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let msg, !msg.isEmpty {
+                        eventError = msg
+                    }
+                }
+            }
+        }
+
+        if exitCode == 0, !sawTurnFailed, (sawTurnCompleted || eventError == nil) {
+            return
+        }
+
+        let stderrText = BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
+        var detail = eventError ?? stderrText
+        if detail.isEmpty, let outText = String(data: stdout, encoding: .utf8) {
+            detail = outText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if detail.isEmpty {
+            detail = "codex 退出码 \(exitCode)"
+        }
+        throw ProviderError.classifyFailure(provider: .codex, rawDetail: detail, exitCode: exitCode)
     }
 
     public func fetch() async throws -> ProviderSnapshot {
@@ -668,4 +831,26 @@ struct CodexRateLimitWindowDTO: Decodable {
     let usedPercent: Double
     let windowDurationMins: Int?
     let resetsAt: Double?
+}
+
+private struct CodexExecEventDTO: Decodable {
+    struct FailureError: Decodable {
+        let message: String?
+
+        init(from decoder: Decoder) throws {
+            if let single = try? decoder.singleValueContainer(),
+               let raw = try? single.decode(String.self)
+            {
+                self.message = raw
+                return
+            }
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.message = try c.decodeIfPresent(String.self, forKey: .message)
+        }
+
+        private enum CodingKeys: String, CodingKey { case message }
+    }
+    let type: String?
+    let message: String?
+    let error: FailureError?
 }

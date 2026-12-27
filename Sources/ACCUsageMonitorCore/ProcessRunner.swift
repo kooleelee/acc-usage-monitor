@@ -282,6 +282,23 @@ public enum ProcessRunner {
     /// 也不再继承 shell 的当前目录，命令行工具不会读到那个目录里的项目级配置。（Claude 另用私有空目录。）
     public static let neutralWorkingDirectory = "/"
 
+    /// Private empty working directory (`0700`, owned by current user, not a symlink) so no project files are in scope.
+    static func preparedIsolatedWorkingDirectory(suffix: String) -> String? {
+        let path = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("\(Sanitizer.validatedBundleIdentifier()).\(suffix)", isDirectory: true)
+            .path
+        if mkdir(path, 0o700) != 0 && errno != EEXIST { return nil }
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == getuid(),
+              (st.st_mode & 0o077) == 0
+        else {
+            return nil
+        }
+        return path
+    }
+
     /// Runs a blocking subprocess `body` on a utility thread. Cancelling the calling Task aborts the child through
     /// `terminationGuard`; the body sees the stop reason and unwinds. Shared by one-shot runs and the Codex session.
     static func runDetached<T: Sendable>(

@@ -104,12 +104,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastStatusBarState: (Bool, [MenuBarStripItem])?
     private var systemObservers: [NSObjectProtocol] = []
 
-    // Orthogonal environment activity state (R3-07: lock screen / dark wake never falsely resume polling).
-    private var isSystemAsleep = false
-    private var isDisplayAsleep = false
-    private var isScreenLocked = false
-    private var isSessionResigned = false
-    private var wasEnvironmentInactive = false
+    // Orthogonal environment activity state (R3-07, BL-034): display sleep/lock pauses UI clock & backdrop while
+    // keeping background refresh + auto-trigger alive when `autoTriggerCountdown` is enabled.
+    private var activityPolicy = EnvironmentActivityPolicy()
+    private var wasDisplayInactive = false
+    private var wasRefreshInactive = false
 
     private static let refreshSpinPeriodSeconds: TimeInterval = RefreshSpinTiming.periodSeconds
 
@@ -121,8 +120,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var refreshSpinStopTask: Task<Void, Never>?
     private var copiedLoginTask: Task<Void, Never>?
 
-    private var isEnvironmentInactive: Bool {
-        isSystemAsleep || isDisplayAsleep || isScreenLocked || isSessionResigned
+    private var isDisplayInactive: Bool {
+        activityPolicy.isDisplayInactive
+    }
+
+    private var isRefreshInactive: Bool {
+        activityPolicy.isRefreshInactive(autoTriggerCountdown: preferences?.autoTriggerCountdown ?? false)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -165,6 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             },
             onSignIn: { [weak self] id in
                 self?.handleSignIn(id)
+            },
+            onTriggerCountdown: { [weak self] id in
+                self?.handleTriggerCountdown(id)
             },
             onContentSizeChanged: { [weak self] size in
                 DispatchQueue.main.async {
@@ -219,7 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         reconcileTimerLifecycle(refreshIfStale: false)
 
-        if preferences.isWidgetVisible || preferences.showPercentInMenuBar {
+        if preferences.isWidgetVisible || preferences.showPercentInMenuBar || preferences.autoTriggerCountdown {
             store.refreshAll(force: true)
         }
     }
@@ -258,12 +264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let dict = CGSessionCopyCurrentDictionary() as? [String: Any] {
             let locked = (dict["CGSSessionScreenIsLocked"] as? Bool)
                 ?? ((dict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false)
-            isScreenLocked = locked
+            activityPolicy.isScreenLocked = locked
 
             if let onConsole = (dict[kCGSessionOnConsoleKey as String] as? Bool)
                 ?? (dict[kCGSessionOnConsoleKey as String] as? NSNumber)?.boolValue
             {
-                isSessionResigned = !onConsole
+                activityPolicy.isSessionResigned = !onConsole
             }
         }
 
@@ -274,37 +280,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         {
             let anyDisplayAwake = activeDisplays.prefix(Int(displayCount)).contains { CGDisplayIsAsleep($0) == 0 }
             if anyDisplayAwake {
-                isDisplayAsleep = false
+                activityPolicy.isDisplayAsleep = false
             }
         } else if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
-            isDisplayAsleep = false
+            activityPolicy.isDisplayAsleep = false
         }
 
-        if !isScreenLocked && !isSessionResigned && !isDisplayAsleep {
-            isSystemAsleep = false
+        if !activityPolicy.isScreenLocked && !activityPolicy.isSessionResigned && !activityPolicy.isDisplayAsleep {
+            activityPolicy.isSystemAsleep = false
         }
         handleEnvironmentStateChanged()
     }
 
     private func reconcileTimerLifecycle(refreshIfStale: Bool) {
-        if isEnvironmentInactive {
-            store.updateTimerLifecycle(clockActive: false, refreshActive: false, refreshIfStale: false)
-            return
-        }
-        // BL-024: the menu bar strip shows countdowns to the minute too, so the clock also runs for it alone.
-        let clockActive = preferences.isWidgetVisible || preferences.showPercentInMenuBar
-        let refreshActive = clockActive
+        let activity = activityPolicy.timerActivity(
+            widgetVisible: preferences.isWidgetVisible,
+            showPercentInMenuBar: preferences.showPercentInMenuBar,
+            autoTriggerCountdown: preferences.autoTriggerCountdown
+        )
         store.updateTimerLifecycle(
-            clockActive: clockActive,
-            refreshActive: refreshActive,
+            clockActive: activity.clockActive,
+            refreshActive: activity.refreshActive,
             refreshIfStale: refreshIfStale
         )
     }
 
     private func handleEnvironmentStateChanged() {
-        let nowInactive = isEnvironmentInactive
-        if nowInactive && !wasEnvironmentInactive {
-            wasEnvironmentInactive = true
+        let nowDisplayInactive = isDisplayInactive
+        let nowRefreshInactive = isRefreshInactive
+
+        if nowDisplayInactive && !wasDisplayInactive {
+            wasDisplayInactive = true
+            uiState.isHovering = false
+            uiState.hoveredTriggerProviderID = nil
+            widgetWindow?.setBackdropActive(false)
+        } else if !nowDisplayInactive && wasDisplayInactive {
+            wasDisplayInactive = false
+            widgetWindow?.setBackdropActive(true)
+            store.refreshClockNow()
+            updateStatusItemAppearance(force: true)
+        }
+
+        if nowRefreshInactive && !wasRefreshInactive {
+            wasRefreshInactive = true
             wakeRefreshTask?.cancel()
             cancelAllWakeRetries()
             manualRefreshProviders.removeAll()
@@ -313,12 +331,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             uiState.isRefreshIconSpinning = false
             uiState.refreshSpinStartedAt = nil
             uiState.refreshSpinEndDate = nil
-            widgetWindow?.setBackdropActive(false)
             store.cancelInFlightRefreshes()
             reconcileTimerLifecycle(refreshIfStale: false)
-        } else if !nowInactive && wasEnvironmentInactive {
-            wasEnvironmentInactive = false
+        } else if !nowRefreshInactive && wasRefreshInactive {
+            wasRefreshInactive = false
             scheduleDebouncedWakeResume()
+        } else {
+            reconcileTimerLifecycle(refreshIfStale: false)
         }
     }
 
@@ -340,7 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isSystemAsleep = true
+                    self?.activityPolicy.isSystemAsleep = true
                     self?.handleEnvironmentStateChanged()
                 }
             }
@@ -348,7 +367,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isSystemAsleep = false
+                    self?.activityPolicy.isSystemAsleep = false
                     self?.reconcileEnvironmentFromSystemTruth()
                 }
             }
@@ -356,7 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isDisplayAsleep = true
+                    self?.activityPolicy.isDisplayAsleep = true
                     self?.handleEnvironmentStateChanged()
                 }
             }
@@ -364,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isDisplayAsleep = false
+                    self?.activityPolicy.isDisplayAsleep = false
                     self?.reconcileEnvironmentFromSystemTruth()
                 }
             }
@@ -372,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             wsCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isSessionResigned = true
+                    self?.activityPolicy.isSessionResigned = true
                     self?.handleEnvironmentStateChanged()
                 }
             }
@@ -380,7 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             wsCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isSessionResigned = false
+                    self?.activityPolicy.isSessionResigned = false
                     self?.reconcileEnvironmentFromSystemTruth()
                 }
             }
@@ -388,7 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             distCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isScreenLocked = true
+                    self?.activityPolicy.isScreenLocked = true
                     self?.handleEnvironmentStateChanged()
                 }
             }
@@ -396,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemObservers.append(
             distCenter.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    self?.isScreenLocked = false
+                    self?.activityPolicy.isScreenLocked = false
                     self?.reconcileEnvironmentFromSystemTruth()
                 }
             }
@@ -417,14 +436,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func scheduleDebouncedWakeResume() {
-        widgetWindow?.setBackdropActive(true)
+        widgetWindow?.setBackdropActive(!isDisplayInactive)
+        store.refreshClockNow()
         updateStatusItemAppearance(force: true)
         reconcileTimerLifecycle(refreshIfStale: false)
         wakeRefreshTask?.cancel()
         cancelAllWakeRetries()
         wakeRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.5))
-            guard let self, !Task.isCancelled, !self.isEnvironmentInactive else { return }
+            guard let self, !Task.isCancelled, !self.isRefreshInactive else { return }
             // Trigger stale refresh first, then arm one-shot retry only for enabled providers actually refreshing (R4-11).
             self.reconcileTimerLifecycle(refreshIfStale: true)
             self.pendingWakeRetryProviders = Set(
@@ -453,7 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard store.isProviderEnabled(id), pendingWakeRetryProviders.remove(id) != nil else { return }
         guard let error,
               (error.kind == .networkFailure || error.kind == .timeout),
-              !isEnvironmentInactive
+              !isRefreshInactive
         else {
             return
         }
@@ -462,8 +482,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? await Task.sleep(for: .seconds(5.5))
             guard let self,
                   !Task.isCancelled,
-                  !self.isEnvironmentInactive,
-                  (self.preferences.isWidgetVisible || self.preferences.showPercentInMenuBar)
+                  !self.isRefreshInactive,
+                  (self.preferences.isWidgetVisible || self.preferences.showPercentInMenuBar || self.preferences.autoTriggerCountdown)
             else { return }
             self.perProviderWakeRetryTasks[id] = nil
             self.store.refreshProvider(id, force: false)
@@ -542,7 +562,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return "\(id.displayName)：读取中…"
             }
             let parts = group.windows.prefix(2).map { "\($0.shortLabel) \($0.remainingPercent)%" }.joined(separator: " · ")
-            return "\(id.displayName)  \(parts)" + (st.status.error != nil ? "（刷新失败，旧数据）" : "")
+            let suffix: String
+            if st.status.error != nil {
+                suffix = "（刷新失败，旧数据）"
+            } else if let triggerPhase = store.triggerPhases[id] {
+                switch triggerPhase {
+                case .triggering: suffix = "（触发计时中…）"
+                case .triggered:
+                    suffix = store.isTriggeredOverdue(id) ? "（未检测到倒计时）" : "（已触发，等待倒计时）"
+                case .failed: suffix = "（触发计时失败）"
+                }
+            } else {
+                suffix = ""
+            }
+            return "\(id.displayName)  \(parts)\(suffix)"
         }
         return (["ACC 用量监测 · \(store.headerStatusText)"] + lines).joined(separator: "\n")
     }
@@ -605,13 +638,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             for id in store.enabledProviderOrder {
                 let st = store.state(for: id)
-                if let snap = st.snapshot, !snap.groups.isEmpty {
-                    for group in snap.groups {
+                if let snap = st.snapshot {
+                    let nonEmptyGroups = snap.groups.filter { !$0.windows.isEmpty }
+                    let primaryGroupID = nonEmptyGroups.first?.id
+                    let triggerPresentation = QuotaTriggerPolicy.menuBarRowPresentation(
+                        eligibility: store.triggerEligibility(for: id),
+                        phase: store.triggerPhases[id],
+                        supportsTrigger: store.supportsCountdownTrigger(id),
+                        canRetryTriggered: store.isTriggeredOverdue(id)
+                    )
+                    for group in nonEmptyGroups {
                         let parts = group.windows.map { "\($0.shortLabel) \($0.remainingPercent)%" }.joined(separator: " · ")
-                        let label = snap.groups.count > 1 ? group.title : id.displayName
-                        let item = NSMenuItem(title: "  \(label)：\(parts)", action: nil, keyEquivalent: "")
-                        item.isEnabled = false
-                        items.append(item)
+                        let label = nonEmptyGroups.count > 1 ? group.title : id.displayName
+                        if group.id == primaryGroupID, let presentation = triggerPresentation {
+                            let item = NSMenuItem(
+                                title: "  \(label)：\(parts)\(presentation.suffix)",
+                                action: presentation.isClickable ? #selector(triggerCountdownFromMenu(_:)) : nil,
+                                keyEquivalent: ""
+                            )
+                            item.toolTip = presentation.toolTip
+                            if presentation.isClickable {
+                                item.target = self
+                                item.representedObject = id.rawValue
+                                item.isEnabled = true
+                            } else {
+                                item.isEnabled = false
+                            }
+                            items.append(item)
+                        } else {
+                            let item = NSMenuItem(title: "  \(label)：\(parts)", action: nil, keyEquivalent: "")
+                            item.isEnabled = false
+                            items.append(item)
+                        }
                     }
                 }
                 if let err = st.status.error {
@@ -673,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reconcileEnvironmentFromSystemTruth()
         store.refreshClockNow()
         store.refreshInstalledProviders()
+        store.refreshOverdueTriggeredProviders()
         updateStatusItemAppearance(force: true)
 
         menu.removeAllItems()
@@ -746,10 +805,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             preferences.pinMode = mode
         case let .selectCardStyle(style):
             uiState.expandedErrorProviderID = nil
+            uiState.hoveredTriggerProviderID = nil
             preferences.cardStyle = style
         case let .selectRefreshInterval(mins):
             guard AppPreferences.refreshIntervalPresets.contains(mins) else { return }
             preferences.refreshIntervalMinutes = mins
+        case let .selectAutoTriggerCountdown(enabled):
+            if enabled {
+                reconcileEnvironmentFromSystemTruth()
+            }
+            preferences.autoTriggerCountdown = enabled
+            handleEnvironmentStateChanged()
+            reconcileTimerLifecycle(refreshIfStale: enabled)
+            if enabled {
+                store.evaluateAutoTriggerNow()
+            }
         case .quit:
             NSApp.terminate(nil)
         }
@@ -795,6 +865,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handleSignIn(id)
     }
 
+    private func handleTriggerCountdown(_ id: ProviderID) {
+        reconcileEnvironmentFromSystemTruth()
+        pendingWakeRetryProviders.remove(id)
+        perProviderWakeRetryTasks.removeValue(forKey: id)?.cancel()
+        store.triggerCountdown(id, isManual: true)
+    }
+
+    @objc private func triggerCountdownFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let id = ProviderID(rawValue: raw) else { return }
+        handleTriggerCountdown(id)
+    }
+
     private func copyLoginCommandToPasteboard(for id: ProviderID, command: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
@@ -826,8 +908,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if uiState.copiedLoginProviderID == id {
                 uiState.copiedLoginProviderID = nil
             }
+            if uiState.hoveredTriggerProviderID == id {
+                uiState.hoveredTriggerProviderID = nil
+            }
         }
-        let shouldRefreshNow = !isEnvironmentInactive && (preferences.isWidgetVisible || preferences.showPercentInMenuBar)
+        let shouldRefreshNow = activityPolicy.timerActivity(
+            widgetVisible: preferences.isWidgetVisible,
+            showPercentInMenuBar: preferences.showPercentInMenuBar,
+            autoTriggerCountdown: preferences.autoTriggerCountdown
+        ).refreshActive
         store.setProviderEnabled(id, enabled: enabled, refreshIfEnabled: shouldRefreshNow)
         reconcileTimerLifecycle(refreshIfStale: false)
         syncRefreshSpinState()
@@ -843,8 +932,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cancelAllWakeRetries()
             uiState.expandedErrorProviderID = nil
             uiState.copiedLoginProviderID = nil
+            uiState.hoveredTriggerProviderID = nil
         }
-        let shouldRefreshNow = enabled && !isEnvironmentInactive && (preferences.isWidgetVisible || preferences.showPercentInMenuBar)
+        let shouldRefreshNow = enabled && activityPolicy.timerActivity(
+            widgetVisible: preferences.isWidgetVisible,
+            showPercentInMenuBar: preferences.showPercentInMenuBar,
+            autoTriggerCountdown: preferences.autoTriggerCountdown
+        ).refreshActive
         store.setAllProvidersEnabled(enabled, refreshNewlyEnabled: shouldRefreshNow)
         reconcileTimerLifecycle(refreshIfStale: false)
         syncRefreshSpinState()

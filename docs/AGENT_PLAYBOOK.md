@@ -33,6 +33,7 @@
 | `Sources/ACCUsageMonitorCore/CodexProvider.swift` | Codex 数据源（`codex app-server --stdio` JSON-RPC `account/rateLimits/read`） |
 | `Sources/ACCUsageMonitorCore/ClaudeCodeProvider.swift` | Claude Code 数据源（官方命令行本地命令 `claude -p "/usage"` 隔离运行 + 文本解析、`claude auth status --json` 取套餐；单飞共享、取消不终止进程、模型调用防护暂停；不读凭证、不访问钥匙串；点击登录时运行官方 `claude auth login`，`BL-033`） |
 | `Sources/ACCUsageMonitorCore/SignIn.swift` | 点一下直接登录的状态（等待 / 失败）、登录失效原因推断（`LoginEndReason`）与对应悬停文案（`BL-033`） |
+| `Sources/ACCUsageMonitorCore/QuotaTrigger.swift` | 满额未倒计时触发计时的资格判定、状态与格子/菜单提示文案（`BL-034`） |
 | `Sources/ACCUsageMonitorCore/AntigravityProvider.swift` | Antigravity 数据源（`agy usage --json` 解析 + glog 根因提取） |
 | `Sources/ACCUsageMonitorCore/UsageCacheStore.swift` | 目录 fd 钉扎（`0700`/`0600`）、Schema 版本化、512KB 上限本地缓存 |
 | `Sources/ACCUsageMonitorCore/UsageStore.swift` | `@MainActor @Observable` 状态编排、生成号防乱序、自适应 `clockTimer`、`refreshTimer`、OSLog `.private` 日志 |
@@ -48,12 +49,12 @@
 | `Sources/ACCUsageMonitor/LegacyLaunchAtLoginCleanup.swift` | 清理旧版本遗留的开机自启登记（一次性迁移） |
 | `scripts/render_screenshots.sh` | 重新生成说明书截图 `docs/images/widget-snapshot-{light,dark}.png`：用应用自己的视图代码 + 演示数据在屏幕外渲染深浅两张（`BL-028`）；改动卡片、极简卡片或菜单栏横条外观后运行一次并肉眼核对。随后由 `scripts/render_social_preview.swift` 合成 GitHub 社交预览图 `docs/images/social-preview.png`（`BL-029`）；这张图有变化时，提醒用户在 GitHub 网页 Settings → General → Social preview 重新上传（没有命令行接口） |
 | `scripts/make_icon.swift` | 构建时生成应用图标 `AppIcon.icns`（由 `build_app.sh` 调用；先画 `.iconset` 再交给系统 `iconutil` 封装。改图标后用 `--png docs/images/app-icon.png 256` 同步说明书顶部图标） |
-| `Tests/ACCUsageMonitorCoreTests/` | Swift Testing 单元测试：`ACCUsageMonitorCoreTests.swift`（示例回归，含真实子进程、脱敏与历次审计回归）+ `SignInTests.swift`（点击登录与失效原因，`BL-033`）+ 三个属性测试文件与工具 `PropertyTesting.swift`（见 `docs/PROPERTY_TESTS.md`）；测试数量以 `build_app.sh` 输出为准 |
+| `Tests/ACCUsageMonitorCoreTests/` | Swift Testing 单元测试：`ACCUsageMonitorCoreTests.swift`（示例回归，含真实子进程、脱敏与历次审计回归）+ `SignInTests.swift`（点击登录与失效原因，`BL-033`）+ `CountdownTriggerTests.swift`（满额短消息触发计时策略、三家命令与状态机，`BL-034`）+ 三个属性测试文件与工具 `PropertyTesting.swift`（见 `docs/PROPERTY_TESTS.md`）；测试数量以 `build_app.sh` 输出为准 |
 
 ### 已确认的产品与 UI 设计约束（用户逐条拍板，迭代时不要回退）
 > 这一节是 UI 约定的唯一完整版本；`AGENTS.md` 只放指向这里的一句话。有意改动某条约定时（对应某个 `BL-XXX`），验收后同步改这里与 `README.md`。
 
-- **双端统一菜单项**（两端都由 `AppMenuModel` 生成）：立即刷新、隐藏/显示桌面小组件、隐藏/显示菜单栏额度、监控服务、卡片样式、窗口层级、自动刷新频率、退出。
+- **双端统一菜单项**（两端都由 `AppMenuModel` 生成）：立即刷新、隐藏/显示桌面小组件、隐藏/显示菜单栏额度、监控服务、卡片样式、窗口层级、自动刷新频率、满额触发计时（`BL-034`，子菜单「仅手动触发 / 自动触发」，默认「仅手动触发」，主菜单项不放勾选避免撑宽菜单）、退出。
 - **应用图标**（`BL-021`）：深夜蓝底三道同心弧（陶土橙 / 珍珠白 / 蓝紫渐变）+ 中心星光，只用配色呼应三家、不放商标；菜单栏隐藏额度或未选服务时显示同款单色标志 `AppMark`。
 - **C1 macOS Liquid Glass 卡片（`BL-019` 改版）**：外观直接跟随 macOS 系统明暗；菜单「卡片样式」可选「标准 / 极简」（偏好键 `accUsageMonitor.cardStyle`，不复用旧 `displayMode`）。
   - **标准卡片**：表头只有 `5小时 | 每周` 两个列标题（上沿留白 14pt、距格子 9pt，不得再压紧）；每行 = 图标 + `Codex`/`Claude`/`Agy` + 两格；格内大号百分比 + **极简英文倒计时**（`4h 34m` / `3d 6h` / `Now`，没用过的满额不显示倒计时也不显示 `Full`；显示 100% 但窗口已开始时照常显示倒计时，`BL-032`）+ 3pt 底部进度线；Claude 的 Sonnet/Opus 等附加周额度按两格一行排在下方并带短名。核心百分比 `.fixedSize(horizontal: true, vertical: false).layoutPriority(2)`。
@@ -61,6 +62,7 @@
   - **五档颜色只看剩余百分比，不要加回“预计用完时间/节奏”预测**（用户明确否决：用量不均匀无法准确预测，`BL-017` 已取消）：≥50% 不上色；<50% 只把数字与进度线变黄；<30% 整格黄；<10% 整格红；0% 红色沙漏 + 多久恢复。**每格只看自己的剩余量，格子之间互不影响**（`BL-023` 取消了“每周告急时 5 小时格变淡”：灰色只留给旧数据，避免含义混淆）；刷新失败显示旧数据时整格灰色虚线框。
   - **文字精简到极限**：不再有「剩余额度」标题、底栏、套餐/重置次数徽章（改放服务名悬停说明）；更新时间与刷新/「···」按钮只在鼠标悬停（或正在刷新）时出现在「每周」标题右侧。所有列宽固定并按最长内容（`100%`、`23h 59m`、`6d 23h`、`59分钟前`）量过，**任何文字不得换行或溢出**；改动布局后须用深浅两种外观、含用完/旧数据/未登录/附加窗口等极端状态截图核对。
 - **Claude 登录失效时点一下直接登录**（`BL-033`）：标准卡片异常条的「登录」按钮、有旧数据时的整个「图标 + Claude + ⚠」、极简卡片图标、菜单栏下拉的异常行，点击都由官方命令行打开浏览器登录；等待时显示「登录中…」/「…」图标（不用沙漏，沙漏只表示用完），失败后才出现「复制登录命令」作后备。短标题区分「已到期 / 已失效 / 未登录」，原因放悬停说明。**不做到期前提醒**（用户两次否决，`D-03`）。Codex / Antigravity 仍为复制命令，要扩展须先实测其登录命令能否无终端运行。
+- **满额未倒计时时短消息触发计时**（`BL-034`）：三家服务均支持，受菜单子菜单「满额触发计时 → 仅手动触发 / 自动触发」（默认「仅手动触发」，偏好键 `accUsageMonitor.autoTriggerCountdown`）控制自动触发，并随时支持点击手动触发（标准卡片满额未倒计时的 5 小时格、极简卡片 5 小时格、菜单栏下拉对应行）。资格为「主分组 5 小时额度 100% 且 `.untouched`、无刷新错误、且主每周额度未用完（>0%）」。小组件平时外观零新增图标/按钮，仅在鼠标悬停标准卡片 5 小时格时在右侧空白处显示「触发计时」，触发中/已触发/失败分别显示「触发中… / 已触发 / 触发失败」（均在 100pt 内无溢出）；自动触发带 30 分钟持久化冷却与 5 分钟后确认补刷。**熄屏/锁屏规则**：开启「自动触发」时，显示器熄屏或锁屏期间仅暂停界面时钟与玻璃背景，后台自动刷新与自动触发保持运行（仅系统真正休眠或退出用户会话时暂停）；切回「仅手动触发」则恢复熄屏/锁屏即停刷（策略见 `EnvironmentActivityPolicy`）。
 - **三家单行卡片对齐与图标**：**Antigravity** 仅保留 `Gemini` 单行额度（彻底移除 `Claude/GPT` 展示与业务逻辑），菜单栏下拉与桌面小组件均与 Codex、Claude Code 保持单行对齐样式；**服务/分组旁不加 `info.circle` 信息图标或展开模型列表**（用户要求极简）。三家图标为自绘矢量（Codex 六环绳结、Claude 不等长光芒、Gemini 蓝紫渐变内凹四角星），菜单栏与极简卡片没有文字，只靠图标区分，改图标须保证 13pt 下仍一眼可辨。
 - **菜单栏图标横条**（`BL-019` 取代 `Codex XX% · Claude XX% · Agy XX%` 文字前缀）：每个已启用服务显示「图标 + 5小时/每周」两个数字，按五档上色（深浅菜单栏均用动态颜色），用完显示沙漏 + 恢复倒计时（与极简卡片同一写法 `2h28m`，随每分钟时钟更新，`BL-024`），读取失败显示 `!`；悬停说明逐行写全服务名与两个额度。关闭「显示菜单栏额度」时只留图标。未选择任何服务时横条为空，菜单栏显示 `UsageStore.noServiceSelectedText`（「未选择服务」，只在 Core 定义一处；菜单、状态行、小组件与悬停提示的零服务文案也都用它，`B20-WORDING` 起不再有「已暂停」「未选择监控服务」等其他说法）。悬停说明与读屏标签每次状态回调都要比较后更新，不能只跟横条的去重 key 走。
 - **服务开关与刷新状态语义**：停用任意服务后，不仅隐藏 UI，还要同步取消在途请求并彻底停止该服务的后台请求与无效定时器（唯一例外：已在运行的 Claude 查询——`/usage` 及其后紧接的一次本地 `auth status`——不强制终止以免打断凭证续期，仅丢弃其结果，`BL-015`）；支持 0/1/2/3 全部组合，且 3 项全选后「全部开启」自动打钩并可再次点击反选全关；菜单栏与小组件菜单选项保持统一（两端都由 `AppMenuModel` 生成，增删菜单项只改这一处；`BL-019` 新增「卡片样式 → 标准 / 极简」，位于「窗口层级」之前）；刷新按钮保留同色原地转圈并整圈起止对齐。

@@ -3104,19 +3104,40 @@ struct SharedMenuModelTests {
         let entries = AppMenuModel.entries(store: store, isWidgetVisible: true)
         #expect(entries.map { $0.title ?? "—" } == [
             "立即刷新", "—", "隐藏桌面小组件", prefs.showPercentInMenuBar ? "隐藏菜单栏额度" : "显示菜单栏额度",
-            "—", "监控服务", "卡片样式", "窗口层级", "自动刷新频率", "—", "退出",
+            "—", "监控服务", "卡片样式", "窗口层级", "自动刷新频率", "满额触发计时", "—", "退出",
         ])
         #expect(entries[0] == .item(title: "立即刷新", action: .refreshAll, isEnabled: true, isChecked: nil))
+        // Top-level items never carry a checkmark gutter; radio options live in submenus.
+        for entry in entries {
+            if case let .item(_, _, _, isChecked) = entry {
+                #expect(isChecked == nil)
+            }
+        }
         #expect(AppMenuModel.entries(store: store, isWidgetVisible: false)[2].title == "显示桌面小组件")
 
         guard case let .submenu(_, services) = entries[5],
               case let .submenu(_, styles) = entries[6],
               case let .submenu(_, pins) = entries[7],
-              case let .submenu(_, intervals) = entries[8]
+              case let .submenu(_, intervals) = entries[8],
+              case let .submenu(_, triggers) = entries[9]
         else {
-            Issue.record("expected four submenus")
+            Issue.record("expected five submenus")
             return
         }
+        #expect(triggers == [
+            .item(title: "仅手动触发", action: .selectAutoTriggerCountdown(false), isEnabled: true, isChecked: true),
+            .item(title: "自动触发", action: .selectAutoTriggerCountdown(true), isEnabled: true, isChecked: false),
+        ])
+        prefs.autoTriggerCountdown = true
+        if case let .submenu(_, triggersOn) = AppMenuModel.entries(store: store, isWidgetVisible: true)[9] {
+            #expect(triggersOn == [
+                .item(title: "仅手动触发", action: .selectAutoTriggerCountdown(false), isEnabled: true, isChecked: false),
+                .item(title: "自动触发", action: .selectAutoTriggerCountdown(true), isEnabled: true, isChecked: true),
+            ])
+        } else {
+            Issue.record("expected trigger submenu")
+        }
+        prefs.autoTriggerCountdown = false
         // BL-019: 卡片样式 standard / mini, exactly one checked.
         #expect(styles == [
             .item(title: "标准", action: .selectCardStyle(.standard), isEnabled: true, isChecked: true),

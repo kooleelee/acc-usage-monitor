@@ -53,12 +53,20 @@ public protocol UsageProvider: Sendable {
     var supportsSignIn: Bool { get }
     /// Runs the CLI's own browser sign-in and returns once it finished. Never sees any credential (BL-033).
     func signIn() async throws
+    /// Whether `triggerCountdown()` can send a minimal message to start an untouched 5-hour quota window (BL-034).
+    var supportsCountdownTrigger: Bool { get }
+    /// Sends the shortest isolated message via the official CLI to start the provider's 5-hour countdown (BL-034).
+    func triggerCountdown() async throws
 }
 
 public extension UsageProvider {
     var supportsSignIn: Bool { false }
     func signIn() async throws {
         throw ProviderError(provider: id, kind: .processFailed, userMessage: "请在终端运行 \(id.loginHint) 登录")
+    }
+    var supportsCountdownTrigger: Bool { false }
+    func triggerCountdown() async throws {
+        throw ProviderError(provider: id, kind: .processFailed, userMessage: "\(id.displayName) 暂不支持触发计时")
     }
     func prepareForManualRetry() {}
     func migrateCachedSnapshot(_ snapshot: ProviderSnapshot) -> ProviderSnapshot? { snapshot }
@@ -820,6 +828,9 @@ public enum Sanitizer {
             // Double-quoted bare named key="value" pairs (slog/logfmt/Rust Debug with spaces or punctuation, PC-01).
             // Scoped to `bareNamed` only so generic `token="expired"` diagnostics stay untouched.
             (#"(?i)("# + bareNamed + #"\s*[:=]\s*(?<!\\)\")(?:\\.|[^\"\\])+(\"?)"#, "$1[REDACTED]$2", .secretKey(.doubleQuote)),
+            // Double-quoted bare generic token="..." / secret="..." requiring >=12 non-numeric content chars so values
+            // with spaces/commas/escapes are redacted while `token="expired"` and `""` stay intact (PA-06).
+            (#"(?i)("# + bareGeneric + #"\s*[:=]\s*(?<!\\)\")(?![0-9]+\")(?:\\.|[^\"\\]){12,}(\"?)"#, "$1[REDACTED]$2", .secretKey(.doubleQuote)),
             // Single-quoted bare key='value' pairs (V-02)
             (#"(?i)("# + bareAll + #"\s*[:=]\s*')(?:\\.|[^'\\])+('?)"#, "$1[REDACTED]$2", .secretKey(.singleQuote)),
             // Bare sensitive key=value / key: value pairs in CLI/HTTP logs (R4-08). Explicit names mask values >= 6 chars;

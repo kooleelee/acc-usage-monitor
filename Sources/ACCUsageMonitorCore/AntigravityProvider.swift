@@ -1,30 +1,324 @@
 import Foundation
+import os
 
 public struct AntigravityProvider: UsageProvider, Sendable {
     public let id: ProviderID = .antigravity
     public let timeoutSeconds: TimeInterval
+    public let triggerTimeoutSeconds: TimeInterval
     public let customExecutablePath: String?
     let allowTempExecutableForTesting: Bool
+    private let modelCache: GeminiModelCache
     /// Background runs never self-update, like Claude's `quietEnvironment`. Without it every `agy usage` spawns a
     /// background update process (verified on a non-Homebrew copy); Homebrew's own `agy` wrapper sets the same value.
     static let quietEnvironment = ["AGY_CLI_DISABLE_AUTO_UPDATE": "true"]
+    private static let modelCacheSeconds: TimeInterval = 3600
+    private static let maxTriggerStdoutBytes = 262_144
 
     public init(
         timeoutSeconds: TimeInterval = 40,
+        triggerTimeoutSeconds: TimeInterval = 45,
         customExecutablePath: String? = nil
     ) {
         self.timeoutSeconds = timeoutSeconds
+        self.triggerTimeoutSeconds = triggerTimeoutSeconds
         self.customExecutablePath = customExecutablePath
         self.allowTempExecutableForTesting = false
+        self.modelCache = GeminiModelCache()
     }
 
     init(
         timeoutSeconds: TimeInterval = 40,
+        triggerTimeoutSeconds: TimeInterval = 45,
         testExecutablePath: String
     ) {
         self.timeoutSeconds = timeoutSeconds
+        self.triggerTimeoutSeconds = triggerTimeoutSeconds
         self.customExecutablePath = testExecutablePath
         self.allowTempExecutableForTesting = true
+        self.modelCache = GeminiModelCache()
+    }
+
+    public var supportsCountdownTrigger: Bool { true }
+
+    static func triggerArguments(model: String) -> [String] {
+        [
+            "-p", "Reply with ok.",
+            "--model", model,
+            "--effort", "low",
+            "--disable-slash-commands",
+            "--sandbox",
+            "--output-format", "json",
+            "--print-timeout", "30s"
+        ]
+    }
+
+    /// Sends a minimal message to the lightest available Gemini model so Antigravity's Gemini 5-hour countdown starts
+    /// (without accidentally hitting Claude/GPT quota), then cleans up the ephemeral conversation (BL-034).
+    public func triggerCountdown() async throws {
+        guard let resolved = CLIEnvironment.resolveProviderExecutable(
+            named: "agy",
+            customPath: customExecutablePath,
+            allowTempForTesting: allowTempExecutableForTesting
+        ) else {
+            throw ProviderError(
+                provider: .antigravity,
+                kind: .cliNotFound,
+                userMessage: "未找到 agy 命令行，请确认已安装 Antigravity（应用从访达打开时读不到终端里的 PATH，只在常用目录查找）"
+            )
+        }
+
+        let environment = CLIEnvironment.whitelistedEnvironment(extraSafePathDirs: resolved.extraSafePathDirs)
+            .merging(Self.quietEnvironment) { _, quiet in quiet }
+        let workingDirectory = ProcessRunner.preparedIsolatedWorkingDirectory(suffix: "agy-trigger")
+            ?? ProcessRunner.neutralWorkingDirectory
+
+        func discoverGeminiModel() async throws -> String {
+            let modelsResult: ProcessResult
+            do {
+                modelsResult = try await ProcessRunner.runOneShot(
+                    executablePath: resolved.executablePath,
+                    arguments: ["models"],
+                    environment: environment,
+                    timeoutSeconds: min(timeoutSeconds, 20),
+                    maxStdoutBytes: Self.maxTriggerStdoutBytes,
+                    currentDirectoryPath: ProcessRunner.neutralWorkingDirectory
+                )
+            } catch ProcessRunnerError.timeout {
+                throw ProviderError(provider: .antigravity, kind: .timeout, userMessage: "读取 Antigravity 模型列表超时")
+            } catch let err as ProcessRunnerError {
+                throw ProviderError.from(err, provider: .antigravity)
+            }
+            guard modelsResult.exitCode == 0 else {
+                let raw = modelsResult.safeStderrText.isEmpty
+                    ? (String(data: modelsResult.stdout, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    : modelsResult.safeStderrText
+                let detail = raw.isEmpty ? "agy models 退出码 \(modelsResult.exitCode)" : Self.extractMeaningfulErrorDetail(from: raw)
+                throw ProviderError.classifyFailure(provider: .antigravity, rawDetail: detail, exitCode: modelsResult.exitCode)
+            }
+            let outText = String(data: modelsResult.stdout, encoding: .utf8) ?? ""
+            guard let model = Self.selectCheapestGeminiModel(from: outText) else {
+                throw ProviderError(
+                    provider: .antigravity,
+                    kind: .invalidResponse,
+                    userMessage: "未找到可用的 Gemini 模型，无法触发计时"
+                )
+            }
+            modelCache.store(model, at: Date())
+            return model
+        }
+
+        func runPrompt(model: String) async throws -> ProcessResult {
+            do {
+                return try await ProcessRunner.runOneShot(
+                    executablePath: resolved.executablePath,
+                    arguments: Self.triggerArguments(model: model),
+                    environment: environment,
+                    timeoutSeconds: triggerTimeoutSeconds,
+                    maxStdoutBytes: Self.maxTriggerStdoutBytes,
+                    currentDirectoryPath: workingDirectory
+                )
+            } catch ProcessRunnerError.timeout {
+                throw ProviderError(provider: .antigravity, kind: .timeout, userMessage: "触发 Antigravity 计时超时")
+            } catch let err as ProcessRunnerError {
+                throw ProviderError.from(err, provider: .antigravity)
+            }
+        }
+
+        let usedCache: Bool
+        let model: String
+        if let cached = modelCache.validModel(now: Date(), maxAge: Self.modelCacheSeconds) {
+            model = cached
+            usedCache = true
+        } else {
+            model = try await discoverGeminiModel()
+            usedCache = false
+        }
+
+        var result = try await runPrompt(model: model)
+        if usedCache, Self.isUnknownModelError(result: result) {
+            modelCache.invalidate()
+            let freshModel = try await discoverGeminiModel()
+            if freshModel != model {
+                result = try await runPrompt(model: freshModel)
+            }
+        }
+
+        let conversationID = try Self.parseTriggerOutput(
+            stdout: result.stdout,
+            stderr: result.stderr,
+            exitCode: result.exitCode,
+            stderrTruncated: result.stderrTruncated
+        )
+
+        if let conversationID, !Task.isCancelled {
+            // Best-effort cleanup: delete the ephemeral trigger conversation so history stays clean.
+            // Note: `-y` must precede positional IDs in Go's flag parser.
+            _ = try? await ProcessRunner.runOneShot(
+                executablePath: resolved.executablePath,
+                arguments: ["conversations", "clean", "-y", conversationID],
+                environment: environment,
+                timeoutSeconds: 10,
+                maxStdoutBytes: 65_536,
+                currentDirectoryPath: ProcessRunner.neutralWorkingDirectory
+            )
+        }
+    }
+
+    /// Picks the lightest Gemini model from `agy models` output so triggering uses minimal quota and never targets
+    /// the separate Claude/GPT pool.
+    static func selectCheapestGeminiModel(from output: String) -> String? {
+        let cleaned = Sanitizer.stripANSI(output)
+        var candidates: [(id: String, score: Int, order: Int)] = []
+        var order = 0
+        for rawChunk in cleaned.components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: "\r"))) {
+            let trimmed = rawChunk.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            guard let firstToken = trimmed.split(whereSeparator: \.isWhitespace).first else { continue }
+            let token = String(firstToken)
+            guard isSafeModelIdentifier(token) else { continue }
+            let lower = token.lowercased()
+            guard lower.contains("gemini"), !lower.contains("claude"), !lower.contains("gpt") else { continue }
+            candidates.append((token, geminiModelCostScore(lower), order))
+            order += 1
+        }
+        return candidates.min { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score < rhs.score }
+            return lhs.order < rhs.order
+        }?.id
+    }
+
+    private static func isSafeModelIdentifier(_ raw: String) -> Bool {
+        guard (2...128).contains(raw.count), !raw.hasPrefix("-") else { return false }
+        // PA-05: reject prose/header tokens such as `Gemini:` or bare `Gemini`; real model slugs use a separator.
+        let punctuation = CharacterSet(charactersIn: "-_.:/")
+        guard let last = raw.unicodeScalars.last, !punctuation.contains(last) else { return false }
+        let hasSeparator = raw.unicodeScalars.contains { s in
+            s.value == 0x2D || s.value == 0x5F || s.value == 0x2E || s.value == 0x2F
+        }
+        guard hasSeparator else { return false }
+        return raw.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x30 && s.value <= 0x39)
+            || (s.value >= 0x41 && s.value <= 0x5A)
+            || (s.value >= 0x61 && s.value <= 0x7A)
+            || s.value == 0x2D || s.value == 0x5F || s.value == 0x2E || s.value == 0x3A || s.value == 0x2F
+        }
+    }
+
+    private static func geminiModelCostScore(_ lower: String) -> Int {
+        // Match whole separator-delimited segments: substring `contains("mini")` would match `"gemini"` itself.
+        let segments = Set(
+            lower.split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == "." || $0 == "/" }).map(String.init)
+        )
+        var score = 0
+        if segments.contains("orchestrator") { score += 1000 }
+        if segments.contains("lite") || segments.contains("nano") || segments.contains("mini") {
+            score += 0
+        } else if segments.contains("flash") || segments.contains("hydrogen") {
+            score += 10
+        } else if segments.contains("helium") {
+            score += 20
+        } else if segments.contains("carbon") {
+            score += 40
+        } else if segments.contains("pro") || segments.contains("neon") {
+            score += 60
+        } else if segments.contains("ultra") {
+            score += 80
+        } else {
+            score += 30
+        }
+
+        if lower.hasSuffix("-none") || lower.hasSuffix("-minimal") {
+            score += 0
+        } else if lower.hasSuffix("-low") {
+            score += 1
+        } else if lower.hasSuffix("-medium") {
+            score += 3
+        } else if lower.hasSuffix("-xhigh") || lower.hasSuffix("-max") {
+            score += 5
+        } else if lower.hasSuffix("-high") {
+            score += 4
+        } else {
+            score += 2
+        }
+        return score
+    }
+
+    static func validatedConversationID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              (8...128).contains(trimmed.count),
+              !trimmed.hasPrefix("-")
+        else { return nil }
+        let valid = trimmed.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x30 && s.value <= 0x39)
+            || (s.value >= 0x41 && s.value <= 0x5A)
+            || (s.value >= 0x61 && s.value <= 0x7A)
+            || s.value == 0x2D || s.value == 0x5F
+        }
+        return valid ? trimmed : nil
+    }
+
+    private static func isUnknownModelError(result: ProcessResult) -> Bool {
+        let outText = String(data: result.stdout, encoding: .utf8) ?? ""
+        let combined = (result.safeStderrText + "\n" + outText).lowercased()
+        // PA-03: inspect JSON error envelopes even when exitCode == 0.
+        if result.exitCode == 0 {
+            let trimmed = outText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let extracted = extractLastJSONObject(from: trimmed) ?? (trimmed.hasPrefix("{") ? trimmed : nil),
+                  let data = extracted.data(using: .utf8),
+                  let env = try? JSONDecoder().decode(AgyUsageEnvelope.self, from: data)
+            else { return false }
+            let hasError = !(env.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || (env.status.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.uppercased() != "SUCCESS" } ?? false)
+            guard hasError else { return false }
+        }
+        return combined.contains("unknown model")
+            || combined.contains("invalid model")
+            || combined.contains("model not found")
+            || combined.contains("not a valid model")
+    }
+
+    static func parseTriggerOutput(
+        stdout: Data,
+        stderr: Data,
+        exitCode: Int32,
+        stderrTruncated: Bool = false
+    ) throws -> String? {
+        let outText = String(data: stdout, encoding: .utf8) ?? ""
+        let envelope: AgyUsageEnvelope? = {
+            let trimmed = outText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let decoder = JSONDecoder()
+            if let data = trimmed.data(using: .utf8),
+               let direct = try? decoder.decode(AgyUsageEnvelope.self, from: data)
+            {
+                return direct
+            }
+            if let extracted = extractLastJSONObject(from: trimmed),
+               let data = extracted.data(using: .utf8)
+            {
+                return try? decoder.decode(AgyUsageEnvelope.self, from: data)
+            }
+            return nil
+        }()
+
+        let statusUpper = envelope?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let envelopeError = envelope?.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // PA-03: require `envelope.error` to be empty even when `status` is omitted with exit 0.
+        if exitCode == 0, envelopeError.isEmpty, (statusUpper == nil || statusUpper == "SUCCESS") {
+            return validatedConversationID(envelope?.conversationId)
+        }
+
+        let errText = BoundedDataBuffer.safeUTF8Text(from: stderr, truncated: stderrTruncated)
+        var detail = envelopeError
+        if detail.isEmpty { detail = errText }
+        if detail.isEmpty { detail = envelope?.response ?? "" }
+        if detail.isEmpty { detail = outText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if detail.isEmpty {
+            detail = statusUpper.map { "status=\($0)" } ?? "agy 退出码 \(exitCode)"
+        } else {
+            detail = extractMeaningfulErrorDetail(from: detail)
+        }
+        throw ProviderError.classifyFailure(provider: .antigravity, rawDetail: detail, exitCode: exitCode)
     }
 
     public func fetch() async throws -> ProviderSnapshot {
@@ -466,7 +760,32 @@ public struct AntigravityProvider: UsageProvider, Sendable {
 
 // MARK: - Decoding DTOs
 
+private final class GeminiModelCache: Sendable {
+    private struct Entry: Sendable {
+        var model: String
+        var fetchedAt: Date
+    }
+
+    private let state = OSAllocatedUnfairLock<Entry?>(initialState: nil)
+
+    func validModel(now: Date, maxAge: TimeInterval) -> String? {
+        state.withLock { entry in
+            guard let entry, now.timeIntervalSince(entry.fetchedAt) < maxAge else { return nil }
+            return entry.model
+        }
+    }
+
+    func store(_ model: String, at date: Date) {
+        state.withLock { $0 = Entry(model: model, fetchedAt: date) }
+    }
+
+    func invalidate() {
+        state.withLock { $0 = nil }
+    }
+}
+
 private struct AgyUsageEnvelope: Decodable {
+    let conversationId: String?
     let status: String?
     let response: String?
     let error: String?
@@ -476,6 +795,7 @@ private struct AgyUsageEnvelope: Decodable {
     let command: AgyCommand?
 
     enum CodingKeys: String, CodingKey {
+        case conversationId = "conversation_id"
         case status
         case response
         case error
@@ -486,7 +806,7 @@ private struct AgyUsageEnvelope: Decodable {
     }
 
     var hasPayload: Bool {
-        command?.data?.groups != nil || status != nil || error != nil
+        command?.data?.groups != nil || status != nil || error != nil || conversationId != nil
     }
 }
 

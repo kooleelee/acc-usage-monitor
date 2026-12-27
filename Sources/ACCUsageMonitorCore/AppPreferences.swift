@@ -29,6 +29,12 @@ public final class AppPreferences {
         public static let legacyLaunchAtLoginCleaned = "accUsageMonitor.legacyLaunchAtLoginCleanedV2"
         /// BL-021 marker: preferences were already migrated from the pre-rename app ID.
         public static let legacyPreferencesMigrated = "accUsageMonitor.legacyPreferencesMigrated"
+        /// BL-034: whether to automatically send a minimal message when a 5-hour quota is 100% untouched.
+        public static let autoTriggerCountdown = "accUsageMonitor.autoTriggerCountdown"
+        /// BL-034: per-provider epoch timestamp of the latest countdown trigger attempt (30-min anti-loop cooldown).
+        public static let lastTriggerTimestamps = "accUsageMonitor.lastTriggerTimestamps"
+        /// BL-034 / SA-02: per-provider epoch timestamp of the latest *succeeded* countdown trigger (restores `.triggered`).
+        public static let lastTriggerSuccessTimestamps = "accUsageMonitor.lastTriggerSuccessTimestamps"
 
         static let prefix = "accUsageMonitor."
         /// BL-021：改名前（v1.5.1 及更早）的偏好键前缀。
@@ -114,6 +120,65 @@ public final class AppPreferences {
         didSet { defaults.set(isWidgetVisible, forKey: Keys.widgetVisible) }
     }
 
+    /// BL-034: automatically trigger countdown via a short message when an enabled service's 5h quota is full & untouched.
+    /// Off by default so the app stays zero-token unless the user opts in.
+    public var autoTriggerCountdown: Bool {
+        didSet {
+            guard autoTriggerCountdown != oldValue else { return }
+            defaults.set(autoTriggerCountdown, forKey: Keys.autoTriggerCountdown)
+            for observer in autoTriggerObservers.values {
+                observer(autoTriggerCountdown)
+            }
+        }
+    }
+
+    public func lastCountdownTriggerDate(for id: ProviderID) -> Date? {
+        persistedProviderDate(forKey: Keys.lastTriggerTimestamps, id: id)
+    }
+
+    public func setLastCountdownTriggerDate(_ date: Date?, for id: ProviderID) {
+        setPersistedProviderDate(date, forKey: Keys.lastTriggerTimestamps, id: id)
+    }
+
+    /// Timestamp of the latest *succeeded* countdown trigger, separate from attempt cooldown (`SA-02`).
+    public func lastCountdownTriggerSuccessDate(for id: ProviderID) -> Date? {
+        persistedProviderDate(forKey: Keys.lastTriggerSuccessTimestamps, id: id)
+    }
+
+    public func setLastCountdownTriggerSuccessDate(_ date: Date?, for id: ProviderID) {
+        setPersistedProviderDate(date, forKey: Keys.lastTriggerSuccessTimestamps, id: id)
+    }
+
+    private func persistedProviderDate(forKey key: String, id: ProviderID) -> Date? {
+        guard let dict = defaults.dictionary(forKey: key),
+              let raw = dict[id.rawValue] as? NSNumber
+        else { return nil }
+        let epoch = raw.doubleValue
+        guard Sanitizer.isValidEpoch(epoch) else { return nil }
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    private func setPersistedProviderDate(_ date: Date?, forKey key: String, id: ProviderID) {
+        var dict: [String: Double] = [:]
+        if let existing = defaults.dictionary(forKey: key) {
+            for (k, v) in existing {
+                if let n = v as? NSNumber, Sanitizer.isValidEpoch(n.doubleValue) {
+                    dict[k] = n.doubleValue
+                }
+            }
+        }
+        if let date, Sanitizer.isValidEpoch(date.timeIntervalSince1970) {
+            dict[id.rawValue] = date.timeIntervalSince1970
+        } else {
+            dict.removeValue(forKey: id.rawValue)
+        }
+        if dict.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else {
+            defaults.set(dict, forKey: key)
+        }
+    }
+
     public var enabledProviders: Set<ProviderID> {
         didSet {
             let ordered = ProviderID.allCases
@@ -185,6 +250,7 @@ public final class AppPreferences {
     @ObservationIgnored private var committedRefreshInterval = 0
     private var nextObserverID: UInt64 = 1
     private var refreshIntervalObservers: [UInt64: (Int) -> Void] = [:]
+    private var autoTriggerObservers: [UInt64: (Bool) -> Void] = [:]
 
     @discardableResult
     public func addRefreshIntervalObserver(_ handler: @escaping (Int) -> Void) -> UInt64 {
@@ -196,6 +262,18 @@ public final class AppPreferences {
 
     public func removeRefreshIntervalObserver(_ id: UInt64) {
         refreshIntervalObservers.removeValue(forKey: id)
+    }
+
+    @discardableResult
+    public func addAutoTriggerCountdownObserver(_ handler: @escaping (Bool) -> Void) -> UInt64 {
+        let id = nextObserverID
+        nextObserverID &+= 1
+        autoTriggerObservers[id] = handler
+        return id
+    }
+
+    public func removeAutoTriggerCountdownObserver(_ id: UInt64) {
+        autoTriggerObservers.removeValue(forKey: id)
     }
 
     public init(defaults: UserDefaults = .standard, defaultEnabledProviders: (() -> Set<ProviderID>)? = nil) {
@@ -219,6 +297,12 @@ public final class AppPreferences {
             self.isWidgetVisible = defaults.bool(forKey: Keys.widgetVisible)
         } else {
             self.isWidgetVisible = true
+        }
+
+        if defaults.object(forKey: Keys.autoTriggerCountdown) != nil {
+            self.autoTriggerCountdown = defaults.bool(forKey: Keys.autoTriggerCountdown)
+        } else {
+            self.autoTriggerCountdown = false
         }
 
         self.enabledProviders = Self.loadPersistedEnabledProviders(defaults: defaults, fallback: defaultEnabledProviders)

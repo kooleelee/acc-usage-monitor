@@ -173,7 +173,8 @@ public final class UsageCacheStore: UsageCacheStoring, Sendable {
                         providerID: snap.providerID,
                         badges: snap.badges,
                         groups: snap.groups,
-                        fetchedAt: Date.distantPast
+                        fetchedAt: Date.distantPast,
+                        loginExpiresAt: snap.loginExpiresAt
                     )
                 }
             }

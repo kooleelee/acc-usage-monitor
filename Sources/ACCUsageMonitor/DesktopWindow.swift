@@ -19,6 +19,8 @@ final class WidgetUIState {
     var isRefreshIconSpinning: Bool = false
     var refreshSpinStartedAt: Date? = nil
     var refreshSpinEndDate: Date? = nil
+    /// BL-034: which provider's untouched 5-hour tile is currently hovered for manual countdown trigger.
+    var hoveredTriggerProviderID: ProviderID? = nil
 }
 
 @MainActor
@@ -240,6 +242,7 @@ final class DesktopWidgetWindow: NSPanel, NSWindowDelegate {
         } else {
             // Reset `isHovering` immediately so hiding via right-click never sticks next temporary reveal (R3-13).
             uiState.isHovering = false
+            uiState.hoveredTriggerProviderID = nil
             pendingDragDownEvent = nil
             pendingDragStartInWindow = nil
             temporaryRevealTask?.cancel()
@@ -323,6 +326,7 @@ final class DesktopWidgetWindow: NSPanel, NSWindowDelegate {
             guard let self, !Task.isCancelled else { return }
             if !NSMouseInRect(NSEvent.mouseLocation, self.frame, false) {
                 self.uiState.isHovering = false
+                self.uiState.hoveredTriggerProviderID = nil
             }
             if self.preferences.pinMode == .desktop {
                 self.applyPinMode(.desktop)

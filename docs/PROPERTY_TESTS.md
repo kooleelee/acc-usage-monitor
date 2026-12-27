@@ -1,7 +1,7 @@
 # 属性测试与不变量清单（BL-020 / BL-025）
 
 > 本文档记录两件事：**历史上修过的每个缺陷现在由哪个测试守护**，以及**代码里隐含的规则（不变量）逐条是怎么验证的**。
-> 测试代码在 `Tests/ACCUsageMonitorCoreTests/` 下的 `PropertyTesting.swift`（工具）、`TextAndFormattingPropertyTests.swift`、`ParserPropertyTests.swift`、`StatePropertyTests.swift`；示例测试在 `ACCUsageMonitorCoreTests.swift` 与 `SignInTests.swift`（`BL-033`）。
+> 测试代码在 `Tests/ACCUsageMonitorCoreTests/` 下的 `PropertyTesting.swift`（工具）、`TextAndFormattingPropertyTests.swift`、`ParserPropertyTests.swift`、`StatePropertyTests.swift`；示例测试在 `ACCUsageMonitorCoreTests.swift`、`SignInTests.swift`（`BL-033`）与 `CountdownTriggerTests.swift`（`BL-034`）。
 
 ## 一、三种测试是什么意思
 
@@ -74,7 +74,7 @@
 | INV-STORE-1…5 | 刷新调度与参考模型一致：过期结果永不覆盖新结果；停用的服务零请求、没有刷新态与报错；「加载中」只在第一次取数时出现；关闭后状态冻结 | 属性测试：随机操作序列（刷新、全部刷新、开关、全开 / 全关、取消、乱序回复、关闭），每步后与参考模型逐项比对，含「取消后仍迟到回复」的场景 | 成立 |
 | INV-CACHE-1 / 2 / 3 | 额度编码再解码不变；没有服务在刷新时，缓存内容等于屏幕上的内容；写盘再读回完全一致 | 属性测试 | INV-CACHE-1 反例已修，其余成立 |
 | INV-CACHE-CAP | 无论缓存文件多大，读回最多 16 组 × 8 格、6 个徽章，文字都有长度上限 | 属性测试 | 成立 |
-| INV-MENU | 每个单选子菜单恰好一个勾；「全部开启」只在三个都开时打勾；没有服务时不能点「立即刷新」 | **穷举证明**：8 种服务组合 × 2 层级 × 2 样式 × 6 频率 × 2 × 2（768 种菜单） | 成立 |
+| INV-MENU | 每个单选子菜单恰好一个勾（含「满额触发计时」）；一级菜单不带勾选框；「全部开启」只在三个都开时打勾；没有服务时不能点「立即刷新」 | **穷举证明**：8 种服务组合 × 2 层级 × 2 样式 × 6 频率 × 2 × 2 × 2（1536 种菜单） | 成立 |
 | INV-PREFS | 刷新频率恒在 1…120 分钟；每个观察者在值真正变化时恰好收到一次通知；服务勾选重启后完全一致 | 属性测试 + **穷举证明**（全部 8 种勾选组合 × 有无残留旧值） | 成立 |
 | INV-GEOM | 小组件放得下时一定完全落在某块屏幕内（留边距）；本来就在屏内时不挪动；夹取两次与一次相同 | 属性测试（1–3 块屏，各种分辨率与摆放） | 成立 |
 | INV-BUF | 输出上限恰好保留前 N 个字节，只在真的丢数据时报告超出 | 属性测试 | 反例已修 |
@@ -153,6 +153,7 @@
 | `BL-031` `P2-01`…`P2-03` | 零服务不算验收通过、无关日志不遮蔽 Claude 结果、Antigravity 长日志统一分类 | `BL-031 P2-01`…`BL-031 P2-03` |
 | `BL-032` | 满额但窗口已开始时保留重置倒计时 | 属性测试 `NaN/Inf clamp, BL-010, BL-032, F-05…`（见 INV-QUOTA） |
 | `BL-033` | 点击登录的等待 / 重来 / 失败 / 停用 / 超时，失效原因推断，到期日写入缓存 | `SignInTests.swift` 整个文件（9 项） |
+| `BL-034` | 满额未倒计时资格（含每周 0% 阻止）、静默/悬停/触发中/已触发/超时重试/失败文案、开关与冷却/成功时间分离持久化、30 分钟防重复与 5 分钟确认防风暴、熄屏/锁屏自动触发电源策略（128 态穷举证明）、三家隔离短消息命令与全量审计收敛回归（`PA-01`–`PA-06`、`SA-01`–`SA-06`） | `CountdownTriggerTests.swift` 整个文件（13 项）与 `sharedMenuProof`（1536 种菜单） |
 
 ### C. 对应代码已删除（BL-015 改用官方命令行后不再读取凭证）
 
