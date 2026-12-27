@@ -38,8 +38,8 @@ let background = NSColor(srgbRed: CGFloat(px[0]) / 255, green: CGFloat(px[1]) / 
 
 let lines = [
     text("ACC 用量监测", roundedFont(54, .bold), 0x1C2230),
-    text("Codex · Claude Code · Antigravity 剩余额度，桌面与菜单栏一眼看清", roundedFont(23, .medium), 0x3D4656),
-    text("ACC Usage Monitor · your AI quota at a glance, on the desktop and in the menu bar", roundedFont(18, .regular), 0x6A7385),
+    text("Codex · Claude Code · Antigravity 额度一眼看清，满额触发 5 小时计时", roundedFont(23, .medium), 0x3D4656),
+    text("ACC Usage Monitor · AI quota at a glance, with optional 5-hour countdown trigger", roundedFont(18, .regular), 0x6A7385),
 ]
 let lineGaps: [CGFloat] = [4, 6]
 let sizes = lines.map { $0.boundingRect(with: NSSize(width: 2000, height: 200), options: [.usesLineFragmentOrigin]).size }

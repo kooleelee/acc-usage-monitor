@@ -4,7 +4,7 @@
 
 [简体中文](README.md) | English
 
-A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining quota and reset countdowns of **Codex**, **Claude Code** and **Antigravity**, both on the desktop and in the menu bar. **ACC** stands for the three services it watches: **A**ntigravity · **C**laude Code · **C**odex.
+A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining quota and reset countdowns of **Codex**, **Claude Code** and **Antigravity**, on the desktop and in the menu bar — and can start an untouched 5-hour countdown early so full quota cycles don't sit idle. **ACC** stands for the three services it watches: **A**ntigravity · **C**laude Code · **C**odex.
 
 > The app's interface is currently in **Simplified Chinese** only.
 
@@ -20,6 +20,16 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 
 <p align="center"><a href="https://github.com/kooleelee/acc-usage-monitor/releases/latest"><b>Download the latest version</b></a> · macOS 14+ · Apple silicon · <a href="#install">How to install</a></p>
 
+## Start 5-hour countdowns early
+
+> A 5-hour quota window only starts ticking after your first message. Every hour it sits untouched at `100%` pushes your next reset further back.
+
+Before you start work in the morning, between meetings, or while you're focused on another tool, an unstarted window quietly costs you reset cycles over the course of the day. With **full-quota countdown trigger**, a minimal isolated message starts the clock as soon as a 5-hour window is full and untouched — at negligible cost, bringing the next reset forward and improving your daily token utilisation without changing how you work.
+
+- **Manual by default, automatic when you want it.** Defaults to 「仅手动触发」 (manual only), so nothing is sent without your say-so. The widget looks unchanged at rest: hover and click an untouched `100%` 5-hour tile on the standard card (also supported on the mini card's 5-hour cell and the menu bar dropdown row), or switch 「满额触发计时」 to 「自动触发」 to handle all enabled services automatically.
+- **Stays active while the screen is off, with clear guardrails.** In automatic mode, background refreshes and triggers keep running while the display sleeps or the screen is locked (as long as the Mac stays awake), while UI timers still pause to save power. A 30-minute cooldown prevents repeat sends, and triggers never run when the weekly quota is exhausted.
+- **Isolated and clean.** Each service runs through its own official CLI with a minimal prompt: Codex in an `--ephemeral` read-only sandbox, Claude Code with tools, user settings and session persistence turned off, and Antigravity using the lightest available Gemini model before cleaning up the temporary conversation. Your workspace stays untouched and your chat history stays clean.
+
 ## Features
 
 - **Reads the official local CLIs. You don't paste cookies or tokens.**
@@ -31,9 +41,8 @@ A lightweight native macOS widget (SwiftUI + AppKit) that shows the remaining qu
 - **Minimal text.** Only the `5小时 | 每周` (5-hour | weekly) column labels and `Codex` / `Claude` / `Agy`. The update time and refresh button appear on hover; the plan is in the tooltip.
 - **Two card styles** (menu 「卡片样式」): standard, or a tiny vertical mini card with only icons and numbers. The card follows the system light/dark appearance and can sit on the desktop or float above windows.
 - **One click to sign in to Claude again.** When your Claude login ends, click 「登录」 (Sign in) on the widget, the Claude icon, or the error row in the menu bar menu. The browser opens, and your quota refreshes once you finish. Hover to see whether the login reached its time limit or stopped working early. For Codex and Antigravity, a click copies the sign-in command.
-- **Start an untouched 5-hour countdown (optional).** When a service's 5-hour quota is at 100% with no countdown yet (and its weekly quota is not exhausted), hover and click the 5-hour tile (or click the service row in the menu bar menu) to send a minimal isolated message that starts the timer. You can also switch 「满额触发计时」 to 「自动触发」 in the menu (defaults to manual only; applies to all enabled services, keeps refreshing and auto-triggering while the display sleeps or the screen is locked as long as the Mac stays awake, and enforces a 30-minute cooldown). The card's resting appearance is unchanged.
 - **Menu bar strip**: each service's icon with its 5-hour/weekly numbers, e.g. `92/28`, coloured by the same five steps.
-- **Low power use.** The timers adapt to what's shown, stop while the screen is locked or the Mac sleeps, and refresh after wake. The app refreshes once on its own after a quota resets.
+- **Low power use.** Timers adapt to what's shown, pause while the screen is locked or the display sleeps (background refreshes pause too by default; in auto-trigger mode they keep running until the Mac sleeps), and refresh after wake. The app refreshes once on its own after a quota resets.
 
 ## Requirements and installation
 
